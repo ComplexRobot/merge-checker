@@ -680,5 +680,16 @@ class LocalModeTests(TempDirCase):
         self.assertFalse(list(ROOT.glob('state')), 'tests must not write state/ into the repo')
 
 
+class GitEnvTests(TempDirCase):
+    def test_a_commit_without_an_author_fails_under_git_env(self):
+        r = Repo(self.tmp / 'r')
+        tree = r.git('write-tree')
+        self.assertTrue(r.git('commit-tree', tree, inp=b'x\n',
+                              env={'GIT_AUTHOR_NAME': AUTHOR[0], 'GIT_AUTHOR_EMAIL': AUTHOR[1]}))
+        p = subprocess.run(['git', '-C', str(r.path), 'commit-tree', tree], input=b'x\n', capture_output=True,
+                           env=git_env())
+        self.assertNotEqual(p.returncode, 0, 'git guessed an author; git_env must refuse that on every machine')
+
+
 if __name__ == '__main__':
     unittest.main()

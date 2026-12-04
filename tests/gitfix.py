@@ -17,9 +17,14 @@ AUTHOR = ('Ada Builder', 'ada@example.com')
 
 
 def git_env(extra=None):
-    """An environment that ignores the user's and the system's git config."""
+    """An environment that ignores the user's and the system's git config.
+
+    user.useConfigOnly makes git refuse to guess an author from the account name, so a commit
+    without GIT_AUTHOR_* fails here as it does on a CI runner whose account has no name.
+    """
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', PYTHONDONTWRITEBYTECODE='1',
+               GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='user.useConfigOnly', GIT_CONFIG_VALUE_0='true',
                GIT_COMMITTER_NAME='Test Committer', GIT_COMMITTER_EMAIL='committer@example.com',
                GIT_COMMITTER_DATE='1700000000 +0000')
     env.update(extra or {})

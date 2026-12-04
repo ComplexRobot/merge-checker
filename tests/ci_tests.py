@@ -676,7 +676,8 @@ class OriginalTests(CiRunCase):
         self.push(m1, 'main')
         x = self.pr_commit({'README.md': 'newer\n'}, parent=c, message='merge-tool: resolve\n\nMerge-Tool-Resolution: 1\n')
         x2 = self.w.git('commit-tree', self.w.git('rev-parse', f'{x}^{{tree}}'), '-p', c, '-p', m1,
-                        inp=b'merge-tool: resolve\n\nMerge-Tool-Resolution: 1\n')
+                        inp=b'merge-tool: resolve\n\nMerge-Tool-Resolution: 1\n',
+                        env={'GIT_AUTHOR_NAME': AUTHOR[0], 'GIT_AUTHOR_EMAIL': AUTHOR[1]})
         self.push(x2, 'agent/feature')
         self.set_pr(x2)
         code, _, err = self.run_ci()
