@@ -1,0 +1,37 @@
+{
+ "what": "base_merged_in, then main moved on (main2 sets TIMEOUT = 9). The base is no longer in head, so the check merges again; TIMEOUT and LIMIT are apart, the merge is clean",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main1",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c1",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "c1",
+    "main1"
+   ]
+  },
+  {
+   "name": "main",
+   "parents": [
+    "main1"
+   ]
+  }
+ ],
+ "expect": {
+  "exit": 0,
+  "resolved": {}
+ }
+}

@@ -1,12 +1,12 @@
 name: Merge checker
-description: Simulates replaying a pull request's commits onto the tip of its base branch with git, then Weave, then Mergiraf, and fails the job when a conflict is left.
+description: Simulates one merge of a pull request's head into the tip of its base branch with git, then Weave, then Mergiraf, and fails the job when a conflict is left or a Python name is defined twice.
 inputs:
   base:
-    description: "Revision to replay onto. Default on a pull request event: refs/remotes/origin/<base branch>, as actions/checkout fetched it."
+    description: "Tip of the branch to merge into. Default on a pull request event: the base commit in the event data (pull_request.base.sha), fetched from refs/heads/<base branch> when the checkout lacks it."
     required: false
     default: ''
   head:
-    description: "Last commit to replay. Default on a pull request event: the pull request's head commit, fetched from refs/pull/<number>/head when the checkout lacks it."
+    description: "Head commit of the pull request. Default on a pull request event: the head commit in the event data (pull_request.head.sha), fetched from refs/pull/<number>/head when the checkout lacks it."
     required: false
     default: ''
 runs:
@@ -47,6 +47,7 @@ runs:
         INPUT_BASE: ${{ inputs.base }}
         INPUT_HEAD: ${{ inputs.head }}
         BASE_REF: ${{ github.event.pull_request.base.ref }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         PYTHONDONTWRITEBYTECODE: '1'
@@ -56,11 +57,17 @@ runs:
         base="$INPUT_BASE"
         head="$INPUT_HEAD"
         if [ -z "$base" ]; then
-          if [ -z "$BASE_REF" ]; then
+          if [ -z "$PR_BASE_SHA" ]; then
             echo "merge check: error: no base: not a pull request event and no base input"
             exit 2
           fi
-          base="refs/remotes/origin/$BASE_REF"
+          base="$PR_BASE_SHA"
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            if ! git fetch --quiet --no-tags origin "refs/heads/$BASE_REF"; then
+              echo "merge check: error: could not fetch refs/heads/$BASE_REF"
+              exit 2
+            fi
+          fi
         fi
         if [ -z "$head" ]; then
           if [ -z "$PR_HEAD_SHA" ]; then

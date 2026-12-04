@@ -1,0 +1,40 @@
+{
+ "what": "base_merged_in, then main moved on and set LIMIT = 50 on the line the PR resolved to 40. The second merge leaves that conflict: failure, naming limits.py",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main1",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c1",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "c1",
+    "main1"
+   ]
+  },
+  {
+   "name": "main",
+   "parents": [
+    "main1"
+   ]
+  }
+ ],
+ "expect": {
+  "exit": 1,
+  "conflict_files": [
+   "limits.py"
+  ],
+  "blocks": 1
+ }
+}

@@ -1,5 +1,5 @@
 {
- "what": "the head is already in the history of base, so base..head is empty: success, nothing to replay",
+ "what": "the head is already in the history of base: success, nothing to merge",
  "commits": [
   {
    "name": "base"

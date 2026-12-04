@@ -4,8 +4,8 @@ Run:  cd tests && python3 -B -m unittest -v corpus_tests
 A case folder holds case.json and one folder of files per commit (an overlay on the commit's first parent).
 case.json: what, commits [{name, parents, message}], base/head (default main and c), cwd_checkout (a commit
 checked out into the folder the script runs in), expect {exit, resolved {file: resolver}, conflict_files, blocks,
-gate_rejected, stopped_at, replayed_first, nothing, error, absent_in_cwd}. An `expect` folder lists files the
-replayed tree holds: base's tree with that overlay must equal the printed final tree.
+gate_rejected, names_twice {file: name}, nothing, error, absent_in_cwd}. An `expect` folder lists files the
+merged tree holds: base's tree with that overlay must equal the printed final tree.
 Every case needs both binaries: the script refuses to run without them.
 """
 import json
@@ -51,34 +51,30 @@ class CorpusTests(TempDirCase):
             self.assertFalse((repo.path / f).exists(), f'{name}: {f} exists: a file of the repo was run')
         if 'error' in ex:
             self.assertIn(ex['error'], last)
-        if ex.get('nothing'):
-            self.assertIn('nothing to replay', last)
+        self.assertEqual('nothing to merge' in last, bool(ex.get('nothing')), out)
         if 'resolved' in ex:
-            got = {}
-            for line in lines:
-                if line.startswith('[') and ': resolved ' in line:
-                    for part in line.split(': resolved ', 1)[1].split(', '):
-                        f, _, r = part.rpartition(' by ')
-                        got[f] = r
+            got = dict(l.strip().split(': resolved by ', 1) for l in lines
+                       if l.startswith('  ') and ': resolved by ' in l)
             self.assertEqual(got, ex['resolved'], out)
         if code == 0 and not ex.get('nothing'):
             tree = [l.split()[-1] for l in lines if l.startswith('final tree ')]
             self.assertEqual(len(tree), 1, out)
             if (folder / 'expect').is_dir():
                 want = repo.tree(repo.commit(overlay(folder / 'expect'), [base]))
-                self.assertEqual(tree[0], want, f'{name}: the replayed tree differs from base + expect/')
+                self.assertEqual(tree[0], want, f'{name}: the merged tree differs from base + expect/')
         if 'conflict_files' in ex:
             listed = [l.strip().split(': ', 1) for l in lines if l.startswith('  ') and ' conflict block(s)' in l]
             self.assertEqual([f for f, _ in listed], ex['conflict_files'], out)
-            self.assertIn(f'leaves {ex["blocks"]} conflict block(s) in {len(ex["conflict_files"])} file(s)', last)
+            self.assertIn(f'leaves {ex["blocks"]} conflict block(s) in {len(ex["conflict_files"])} file(s): '
+                          + ', '.join(ex['conflict_files']), last)
         if 'gate_rejected' in ex:
             self.assertTrue(any(' conflict block(s)' in l and f'rejected ({ex["gate_rejected"]}' in l
                                 for l in lines), out)
-        if 'stopped_at' in ex:
-            self.assertIn(f'commit {sha[ex["stopped_at"]][:12]} ', last)
-            for n in ex.get('replayed_first', []):
-                self.assertTrue(any(l.startswith('[') and f' {sha[n][:12]} ' in l and l.endswith(': clean')
-                                    for l in lines), out)
+        if 'names_twice' in ex:
+            self.assertIn('the merge defines a name twice in ', last)
+            for f, k in ex['names_twice'].items():
+                self.assertIn(f'{f} ({k})', last)
+                self.assertTrue(any(l.startswith(f'  {f}: {k} defined 2 times') for l in lines), out)
         return lines
 
 
@@ -97,7 +93,9 @@ class CorpusShapeTests(unittest.TestCase):
     def test_the_cases_of_the_spec_exist(self):
         names = {p.name for p in CORPUS.iterdir() if (p / 'case.json').is_file()}
         self.assertEqual(names, {'clean_replay', 'conflict_left', 'auto_accepted', 'auto_rejected', 'union_attribute',
-                                 'python_shadow', 'second_commit_conflicts', 'empty_range', 'merge_commit_in_range'})
+                                 'python_shadow', 'empty_range', 'merge_commit_in_range', 'name_twice',
+                                 'base_merged_in', 'base_moved_again_clean', 'base_moved_again_conflict',
+                                 'three_commits'})
 
 
 if __name__ == '__main__':

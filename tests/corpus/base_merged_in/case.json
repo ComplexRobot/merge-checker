@@ -1,0 +1,31 @@
+{
+ "what": "the PR set LIMIT = 40 where main set LIMIT = 30, and an agent resolved that by merging main into the PR branch (a two-parent commit c, LIMIT = 40 kept). main is in head: nothing to merge, success",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c1",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "c1",
+    "main"
+   ]
+  }
+ ],
+ "expect": {
+  "exit": 0,
+  "nothing": true
+ }
+}

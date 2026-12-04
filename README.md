@@ -1,14 +1,20 @@
 # merge-checker
 
-A GitHub Action that answers one question: can this pull request's commits be replayed onto the tip of its base branch?
+A GitHub Action that answers one question: does this pull request merge cleanly into the tip of its base branch?
 
-It replays the commits of `base..head`, oldest first, one at a time, onto the base tip in a scratch clone. Where git leaves a file in conflict, Weave and then Mergiraf try that file. A resolver's result counts only when it passes a gate: no conflict markers left, the file still parses (Python, YAML, JSON, shell), no Python function or class newly defined twice, and its lines are exactly the lines of both sides minus the common base. Nothing changes in the checkout. The check creates no ref, makes no commit you can see and pushes nothing.
+It simulates one merge of the pull request's head commit into the base tip in a scratch clone (`git merge -s ort --no-commit`), the way the pull request will land. The history between the merge base and the head does not matter: it may hold merge commits, for example when the base branch was merged into the pull request's branch to resolve a conflict. When the base tip is already in the head, there is nothing to merge. When there are several merge bases, git merges them into one virtual base first.
+
+Where git leaves a file in conflict, Weave and then Mergiraf try that file. A resolver's result counts only when it passes a gate: no conflict markers left, the file still parses (Python, YAML, JSON, shell), no Python function or class newly defined twice, and its lines are exactly the lines of both sides minus the common base.
+
+Then the name check looks at every Python file the merge changes, also when git reported no conflict. A file fails when the merged result defines a function or class name twice in one module or class body more often than the base side and the head side each do. Python keeps only the last definition, so the first one silently stops existing. Two branches that each add a test with the same name to one class merge in git with no conflict, and one test stops running. This check catches that. The name `_`, `@overload` stubs and `@x.setter`, `@x.deleter` or `@x.register` on a def named `x` are exempt.
+
+Nothing changes in the checkout. The check creates no ref, makes no commit and pushes nothing.
 
 ## Workflow example
 
 ```yaml
 name: Merge check
-on: pull_request_target
+on: pull_request
 permissions:
   contents: read
 jobs:
@@ -21,24 +27,22 @@ jobs:
       - uses: ComplexRobot/merge-checker@v1
 ```
 
-On a pull request event the action takes `refs/remotes/origin/<base branch>` as fetched by `actions/checkout` for the base, and the pull request's head commit for the head. When the checkout lacks the head commit, the action fetches `refs/pull/<number>/head`. The optional inputs `base` and `head` override both.
+On a `pull_request` or `pull_request_target` event the action takes the base and head commits from the event data (`pull_request.base.sha` and `pull_request.head.sha`). On `pull_request`, `actions/checkout` checks out GitHub's own merge commit; the action does not use it. When the checkout lacks a commit, the action fetches `refs/heads/<base branch>` or `refs/pull/<number>/head`. The optional inputs `base` and `head` override both. The checkout needs the full history (`fetch-depth: 0`): in a shallow clone the merge base is unknown, and the check stops with exit 2.
 
 The action runs `merge_check.py` from this repository, never code from the pull request. It needs no token. Its only network calls are that fetch and the download of the two binaries. It writes nothing outside `$RUNNER_TEMP/merge-checker`.
 
 ## Green and red
 
-- Green: every commit replays with no conflict left. The last line is `merge check: success: ...` with the counts.
-- Red, exit 1: a commit leaves a conflict. The check stops at that commit and prints each conflicted file with its number of conflict blocks and what each resolver did. The last line is `merge check: failure: ...`.
-- Red, exit 2: the check could not run. The last line starts with `merge check: error:`. Causes: a binary is missing or its sha256 differs from tools.lock, PyYAML cannot be imported, a commit is missing, `base..head` holds a merge commit, or the folder is not a git repository. A check that could not run never reports success.
-
-An empty `base..head` is a success with "nothing to replay".
+- Green: the merge leaves no conflict and no name defined twice. The last line is `merge check: success: ...` with the counts, or `merge check: success: nothing to merge` when one commit already contains the other.
+- Red, exit 1: the merge leaves a conflict that no resolver settled, or it defines a Python name twice. The lines above list each file with its conflict blocks and what each resolver did, or the name and its line numbers. The last line is `merge check: failure: ...` and names the files, at most five, then "and N more".
+- Red, exit 2: the check could not run. The last line starts with `merge check: error:`. Causes: a binary is missing or its sha256 differs from tools.lock, PyYAML cannot be imported, a commit is missing, base and head share no history, the clone is shallow, or the folder is not a git repository. A check that could not run never reports success.
 
 ## Exit codes
 
 | code | meaning |
 |---|---|
 | 0 | success |
-| 1 | failure: a conflict is left |
+| 1 | failure: a conflict is left or a name is defined twice |
 | 2 | error: the check could not run |
 
 ## Running it elsewhere

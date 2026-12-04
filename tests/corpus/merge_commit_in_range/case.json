@@ -1,5 +1,5 @@
 {
- "what": "the PR merged main into its branch: base..head holds a merge commit, which the check cannot replay one commit at a time. Exit 2, never success",
+ "what": "the PR branch holds a two-parent commit that joins two of its own branches (x adds NOTES.md, y changes area), and main changed describe. The one merge of head into main is clean",
  "commits": [
   {
    "name": "base"
@@ -17,15 +17,21 @@
    ]
   },
   {
+   "name": "y",
+   "parents": [
+    "base"
+   ]
+  },
+  {
    "name": "c",
    "parents": [
     "x",
-    "main"
+    "y"
    ]
   }
  ],
  "expect": {
-  "exit": 2,
-  "error": "merge commit"
+  "exit": 0,
+  "resolved": {}
  }
 }

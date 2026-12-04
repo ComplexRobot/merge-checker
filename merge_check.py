@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""merge_check.py: can the commits base..head be replayed onto base?
+"""merge_check.py: does head merge into base?
 
   python3 -B merge_check.py --base REV --head REV [--repo DIR]
 
-Replays the commits of base..head, oldest first, onto base in a scratch clone of DIR (default: the
-current folder). Where git leaves a file in conflict, Weave and then Mergiraf try that file, and a result
-counts only when the gate accepts it. Nothing changes in DIR: no ref, no commit, no push.
+Simulates one merge of head into base (`git merge -s ort --no-commit`) in a scratch clone of DIR (default:
+the current folder), as the pull request would land. Any history between the merge base and head is fine,
+merge commits too; when base is already in head there is nothing to merge. Where git leaves a file in
+conflict, Weave and then Mergiraf try that file, and a result counts only when the gate accepts it. Then
+every Python file the merge changes must not define a def/class name twice in one scope more often than
+base and head each do. Nothing changes in DIR: no ref, no commit, no push.
 
-Exit 0 success (every commit replays with no conflict left), 1 failure (a commit leaves a conflict),
-2 error (the check could not run). The last line starts with `merge check: success`, `merge check: failure`
+Exit 0 success (the merge leaves no conflict and no name defined twice), 1 failure (a conflict is left or a
+name is defined twice; the last line names the files), 2 error (the check could not run). The last line
+starts with `merge check: success`, `merge check: failure`
 or `merge check: error`.
 
 The binaries come from MERGE_TOOL_WEAVE and MERGE_TOOL_MERGIRAF (default: bin/ next to this file) and run
@@ -36,7 +40,7 @@ SUCCESS, FAILURE, ERROR = 0, 1, 2
 # .gitattributes, so a line in the project cannot switch conflicts off (merge=union), run a filter, expand
 # $Id$, convert line ends or encodings, or change the conflict marker size the check looks for.
 CLONE_ATTRIBUTES = '* merge -filter -ident -text -working-tree-encoding !conflict-marker-size\n'
-# Every commit the check makes in the scratch clone has this author and committer.
+# The merge in the scratch clone runs with this author and committer.
 IDENTITY = {'GIT_AUTHOR_NAME': 'merge check', 'GIT_AUTHOR_EMAIL': 'merge-check@localhost',
             'GIT_COMMITTER_NAME': 'merge check', 'GIT_COMMITTER_EMAIL': 'merge-check@localhost'}
 REPO_VARS = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR',
@@ -216,6 +220,40 @@ def defs_of(data):
 def new_dups(before, after):
     """Names defined more often in `after` than in any of `before` (a list of py_dups results)."""
     return {k: v for k, v in after.items() if len(v) > max([len(b.get(k, [])) for b in before if b] or [0])}
+
+
+def step_names(c, base, head):
+    """(bad, checked): every Python file the merge changes (index against base, conflicts left aside) whose
+    merged text defines a def/class name twice in one scope more often than both the base side and the head
+    side do. bad is [(label, {name: [line, ...]})]; checked counts the files looked at."""
+    r = c.git('diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=AM', base, '--')
+    bad, checked = [], 0
+    for n in [x for x in r.stdout.split('\0') if x]:
+        if c.ext_of(n) != '.py':
+            continue
+        after = defs_of(blob_at(c, f':0:{n}') or b'')
+        checked += 1
+        if after is None:
+            say(f'  {clean(n)}: does not parse; names not checked')
+            continue
+        before = [defs_of(x) if x is not None else {} for x in (blob_at(c, f'{base}:{n}'), blob_at(c, f'{head}:{n}'))]
+        fresh = new_dups([b or {} for b in before], after)
+        for k, v in after.items():
+            if k not in fresh:
+                say(f'  {clean(n)}: note: {clean(k)} is defined {len(v)} times on the base or head side already')
+        if fresh:
+            bad.append((n, fresh))
+    return bad, checked
+
+
+LIST_MAX = 5
+
+
+def file_list(names):
+    """'a, b, c, d, e and 2 more': at most LIST_MAX names, one printable line."""
+    names = [clean(n) for n in names]
+    more = len(names) - LIST_MAX
+    return ', '.join(names[:LIST_MAX]) + (f' and {more} more' if more > 0 else '')
 
 
 # ---- parse checks ----------------------------------------------------------------------
@@ -463,6 +501,11 @@ def check(base_rev, head_rev, repo, work):
                        env=child_env(), stdin=subprocess.DEVNULL)
     if r.returncode:
         raise Error(f'{src} is not a git repository')
+    r = subprocess.run(['git', '-C', str(src), 'rev-parse', '--is-shallow-repository'], capture_output=True,
+                       text=True, env=child_env(), stdin=subprocess.DEVNULL)
+    if r.stdout.strip() != 'false':
+        raise Error(f'{src} is a shallow clone, so the merge base is unknown; fetch the full history '
+                    '(actions/checkout: fetch-depth: 0)')
     problems = setup_problems()
     if problems:
         raise Error('setup: ' + '; '.join(problems))
@@ -477,65 +520,70 @@ def check(base_rev, head_rev, repo, work):
     attrs = attrs if attrs.is_absolute() else clone / attrs
     attrs.parent.mkdir(parents=True, exist_ok=True)
     attrs.write_text(CLONE_ATTRIBUTES)               # before any checkout
-    merges = c.out('rev-list', '--min-parents=2', f'{base}..{head}').split()
-    if merges:
-        raise Error(f'{base[:12]}..{head[:12]} holds {len(merges)} merge commit(s), first {merges[-1][:12]}; '
-                    'the check replays single-parent commits only')
-    commits = c.out('rev-list', '--reverse', f'{base}..{head}').split()
-    say(f'merge check: base {base[:12]} ({clean(base_rev)}), head {head[:12]} ({clean(head_rev)}), '
-        f'{len(commits)} commit(s) to replay')
-    if not commits:
-        say(f'merge check: success: nothing to replay (head {head[:12]} is already in base {base[:12]})')
-        return SUCCESS
+    say(f'merge check: base {base[:12]} ({clean(base_rev)}), head {head[:12]} ({clean(head_rev)})')
+    for a, b in ((base, head), (head, base)):
+        r = c.git('merge-base', '--is-ancestor', a, b, check=False)
+        if r.returncode not in (0, 1):
+            raise Error(f'git merge-base --is-ancestor failed ({r.returncode}): {r.stderr.strip()}')
+        if r.returncode == 0:
+            say(f'merge check: success: nothing to merge ({"base" if a == base else "head"} {a[:12]} is already '
+                f'in {"head" if a == base else "base"} {b[:12]})')
+            return SUCCESS
+    bases = c.git('merge-base', '--all', base, head, check=False).stdout.split()
+    if not bases:
+        raise Error(f'base {base[:12]} and head {head[:12]} have no merge base (unrelated or shallow history)')
+    say(f'merge base: {", ".join(b[:12] for b in bases)}' +
+        (f' ({len(bases)} merge bases; git merges them into one virtual base first)' if len(bases) > 1 else ''))
     c.git('checkout', '--quiet', '--detach', base)
-    resolved = 0
-    for i, sha in enumerate(commits, 1):
-        subject = clean(c.out('log', '-1', '--format=%s', sha))[:80]
-        where = f'[{i}/{len(commits)}] {sha[:12]} {subject}'
-        r = c.git('-c', 'merge.conflictStyle=diff3', 'cherry-pick', '--no-commit', sha, check=False)
-        solved, tried, left = {}, {}, []
-        if r.returncode:
-            files = c.unmerged()
-            if not files:
-                raise Error(f'git cherry-pick of {sha[:12]} failed: {r.stderr.strip()}')
-            left, solved, tried = first_pass(c, files)
-            left = sorted(set(left) | set(c.unmerged()))
+    r = c.git('-c', 'merge.conflictStyle=diff3', 'merge', '--quiet', '--no-commit', '--no-ff', '--no-edit',
+              '-s', 'ort', head, check=False, env=IDENTITY)
+    solved, tried, left = {}, {}, []
+    if r.returncode:
+        files = c.unmerged()
+        if not files:
+            raise Error(f'git merge of {head[:12]} into {base[:12]} failed: {r.stderr.strip()}')
+        left, solved, tried = first_pass(c, files)
+        left = sorted(set(left) | set(c.unmerged()))
+    say('git merge: ' + (f'{len(left) + len(solved)} file(s) in conflict' if r.returncode else 'clean'))
+    for label, name in solved.items():
+        say(f'  {clean(label)}: resolved by {name}')
+    blocks = 0
+    for label in left:
+        try:
+            n = len(file_blocks(c.repo / label)[1])
+        except BadMarkers as e:
+            n = 0
+            say(f'  {clean(label)}: {clean(e)}')
+        blocks += n
+        how = ', '.join(f'{name} ' + (res if res in ('accepted', 'timed out') else f'rejected ({clean(res)})')
+                        for name, res in tried.get(label, [])) or \
+            'none (no resolver takes this file, or it has no conflict block)'
+        say(f'  {clean(label)}: {n} conflict block(s); resolvers tried: {how}')
+    dups, checked = step_names(c, base, head)
+    for label, fresh in dups:
+        for k, v in fresh.items():
+            say(f'  {clean(label)}: {clean(k)} defined {len(v)} times (lines {", ".join(map(str, v))}); '
+                'the earlier definition silently stops existing')
+    if left or dups:
+        why = []
         if left:
-            say(f'{where}: conflict')
-            blocks = 0
-            for label in left:
-                try:
-                    n = len(file_blocks(c.repo / label)[1])
-                except BadMarkers as e:
-                    n = 0
-                    say(f'  {clean(label)}: {clean(e)}')
-                blocks += n
-                how = ', '.join(f'{name} ' + (res if res in ('accepted', 'timed out') else f'rejected ({clean(res)})')
-                                for name, res in tried.get(label, [])) or \
-                    'none (no resolver takes this file, or it has no conflict block)'
-                say(f'  {clean(label)}: {n} conflict block(s); resolvers tried: {how}')
-            for label, name in solved.items():
-                say(f'  {clean(label)}: resolved by {name}')
-            say(f'merge check: failure: commit {sha[:12]} ({i} of {len(commits)}) leaves {blocks} conflict '
-                f'block(s) in {len(left)} file(s); {i - 1} commit(s) replayed before it')
-            return FAILURE
-        tree = c.out('write-tree')
-        new = c.git('commit-tree', tree, '-p', 'HEAD', inp=f'replay of {sha}\n', env=IDENTITY).stdout.strip()
-        c.git('reset', '--quiet', '--hard', new)
-        resolved += len(solved)
-        say(f'{where}: ' + ('clean' if not r.returncode else
-                            'resolved ' + ', '.join(f'{clean(f)} by {n}' for f, n in solved.items())))
-    say(f'final tree {c.out("rev-parse", "HEAD^{tree}")}')
-    say(f'merge check: success: {len(commits)} commit(s) replayed onto {base[:12]}, '
-        f'{resolved} conflicted file(s) resolved by Weave or Mergiraf, 0 conflicts left')
+            why.append(f'the merge leaves {blocks} conflict block(s) in {len(left)} file(s): {file_list(left)}')
+        if dups:
+            why.append(f'the merge defines a name twice in {len(dups)} file(s): ' + file_list(
+                f'{label} ({", ".join(fresh)})' for label, fresh in dups))
+        say('merge check: failure: ' + '; '.join(why))
+        return FAILURE
+    say(f'final tree {c.out("write-tree")}')
+    say(f'merge check: success: head {head[:12]} merges into base {base[:12]}, {len(solved)} conflicted file(s) '
+        f'resolved by Weave or Mergiraf, 0 conflicts left, {checked} Python file(s) with no name defined twice')
     return SUCCESS
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description='Can the commits base..head be replayed onto base? '
-                                            'Exit 0 success, 1 failure (conflict left), 2 error.')
-    p.add_argument('--base', required=True, help='revision to replay onto')
-    p.add_argument('--head', required=True, help='last commit to replay')
+    p = argparse.ArgumentParser(description='Does head merge into base? Exit 0 success, 1 failure (conflict '
+                                            'left or a name defined twice), 2 error.')
+    p.add_argument('--base', required=True, help='tip of the branch to merge into')
+    p.add_argument('--head', required=True, help='head commit of the pull request')
     p.add_argument('--repo', default='.', help='git repository (default: the current folder)')
     try:
         a = p.parse_args(argv)

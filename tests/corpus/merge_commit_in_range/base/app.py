@@ -1,1 +1,6 @@
-X = 1
+def area(w, h):
+    return w * h
+
+
+def describe(w, h):
+    return f'{w}x{h}'

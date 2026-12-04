@@ -7,7 +7,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from gitfix import AUTHOR, Repo, ROOT, TempDirCase, git_env, run_check
+from gitfix import AUTHOR, Repo, ROOT, TempDirCase, git_env, need, run_check
 
 spec = importlib.util.spec_from_file_location('merge_check_under_test', ROOT / 'merge_check.py')
 M = importlib.util.module_from_spec(spec)
@@ -54,11 +54,46 @@ class CannotRunTests(TempDirCase):
         self.error('--head 0123456789abcdef: no such commit', head='0123456789abcdef')
         self.error('--base no-such-branch: no such commit', base='no-such-branch')
 
+    def test_a_shallow_clone_is_an_error(self):
+        shallow = self.tmp / 'shallow'
+        self.r.git('update-ref', 'refs/heads/main', self.main)
+        subprocess.run(['git', 'clone', '-q', '--depth', '1', '-b', 'main', f'file://{self.r.path}', str(shallow)],
+                       check=True, capture_output=True, env=git_env(), stdin=subprocess.DEVNULL)
+        self.error('is a shallow clone', repo=shallow, base='HEAD', head='HEAD')
+
     def test_bad_arguments_exit_2(self):
         r = subprocess.run(['python3', '-B', str(ROOT / 'merge_check.py'), '--base', 'x'], capture_output=True,
                            text=True, env=git_env(), stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stdout.splitlines()[-1], 'merge check: error: bad arguments')
+
+
+class RedLineTests(TempDirCase):
+    """What the last line of a red result names, and what the name check leaves alone."""
+    def setUp(self):
+        super().setUp()
+        need(self, 'weave', 'mergiraf')
+        self.r = Repo(self.tmp / 'repo')
+
+    def test_the_last_line_names_at_most_five_files(self):
+        names = [f'f{i}.txt' for i in range(7)]
+        base = self.r.commit({n: 'x = 1\n' for n in names}, message='base\n')
+        main = self.r.commit({n: 'x = 2\n' for n in names}, [base], message='main\n')
+        pr = self.r.commit({n: 'x = 3\n' for n in names}, [base], message='PR\n')
+        code, lines, out = run_check(self.r.path, main, pr)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(lines[-1], 'merge check: failure: the merge leaves 7 conflict block(s) in 7 file(s): '
+                                    'f0.txt, f1.txt, f2.txt, f3.txt, f4.txt and 2 more')
+
+    def test_a_name_already_twice_on_the_base_side_is_no_failure(self):
+        twice = 'def f():\n    return 1\n\n\ndef f():\n    return 2\n'
+        base = self.r.commit({'a.py': twice + '\n\nX = 1\n'}, message='base\n')
+        main = self.r.commit({'b.py': 'B = 1\n'}, [base], message='main\n')
+        pr = self.r.commit({'a.py': twice + '\n\nX = 2\n'}, [base], message='PR\n')
+        code, lines, out = run_check(self.r.path, main, pr)
+        self.assertEqual(code, 0, out)
+        self.assertIn('  a.py: note: f is defined 2 times on the base or head side already', lines)
+        self.assertTrue(lines[-1].endswith(', 1 Python file(s) with no name defined twice'), out)
 
 
 class GateTests(TempDirCase):

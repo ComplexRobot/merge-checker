@@ -1,0 +1,26 @@
+{
+ "what": "main and the PR each add a method test_counts to CountTests, at different places. git merges it with no conflict and Python keeps only the second, so one test stops running; the name check fails the merge",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ]
+  }
+ ],
+ "expect": {
+  "exit": 1,
+  "names_twice": {
+   "suite.py": "CountTests.test_counts"
+  }
+ }
+}

@@ -1,0 +1,37 @@
+{
+ "what": "a PR of three commits: c1 sets LIMIT = 40 where main set 30, c2 adds NOTES.md, c3 sets LIMIT back to 20. Replayed one by one, c1 conflicts; the combined change only adds NOTES.md, so the one merge is clean",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c1",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c2",
+   "parents": [
+    "c1"
+   ]
+  },
+  {
+   "name": "c3",
+   "parents": [
+    "c2"
+   ]
+  }
+ ],
+ "head": "c3",
+ "expect": {
+  "exit": 0,
+  "resolved": {}
+ }
+}

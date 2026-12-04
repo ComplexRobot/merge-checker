@@ -38,15 +38,16 @@ jobs:
         run: python3 -B -m unittest discover -s tests -p '*_tests.py' -v
 
   action:
-    name: Run the action on a clean and a conflicting change
+    name: Run the action on a clean, a conflicting and a name-twice change
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           path: merge-checker
-      # A small repo at the workspace root: main and two branches cut from its first commit.
-      # clean adds a file; conflict sets the line main changed to another value.
+      # A small repo at the workspace root: main and three branches cut from its first commit.
+      # clean adds a file; conflict sets the line main changed to another value; twice adds a test
+      # test_counts to suite.py where main added one of the same name at another place.
       - name: Build a small repo
         shell: sh
         env:
@@ -58,11 +59,13 @@ jobs:
           set -eu
           git init -q -b main .
           printf 'LIMIT = 20\n' > limits.py
-          git add limits.py
+          printf 'class CountTests:\n    def test_one(self):\n        pass\n\n    def test_two(self):\n        pass\n' > suite.py
+          git add limits.py suite.py
           git commit -q -m base
           git branch start
           printf 'LIMIT = 30\n' > limits.py
-          git commit -q -am 'main raises the limit'
+          printf 'class CountTests:\n    def test_one(self):\n        pass\n\n    def test_counts(self):\n        pass\n\n    def test_two(self):\n        pass\n' > suite.py
+          git commit -q -am 'main raises the limit and adds test_counts'
           git checkout -q -b clean start
           printf 'Notes.\n' > NOTES.md
           git add NOTES.md
@@ -70,6 +73,9 @@ jobs:
           git checkout -q -b conflict start
           printf 'LIMIT = 40\n' > limits.py
           git commit -q -am 'raise the limit further'
+          git checkout -q -b twice start
+          printf '\n    def test_counts(self):\n        pass\n' >> suite.py
+          git commit -q -am 'add test_counts'
           git checkout -q main
       - name: Clean change (must pass)
         uses: ./merge-checker
@@ -80,7 +86,7 @@ jobs:
         shell: sh
         run: |
           set -eu
-          tail -n 1 "$RUNNER_TEMP/merge-checker/check.log" | grep '^merge check: success: 1 commit(s) replayed'
+          tail -n 1 "$RUNNER_TEMP/merge-checker/check.log" | grep '^merge check: success: head [0-9a-f]* merges into base'
       - name: Conflicting change (must fail)
         id: conflict
         continue-on-error: true
@@ -96,7 +102,26 @@ jobs:
           set -eu
           test "$OUTCOME" = failure
           grep '^  limits.py: 1 conflict block(s)' "$RUNNER_TEMP/merge-checker/check.log"
-          tail -n 1 "$RUNNER_TEMP/merge-checker/check.log" | grep '^merge check: failure: '
+          tail -n 1 "$RUNNER_TEMP/merge-checker/check.log" | grep '^merge check: failure: .*: limits\.py$'
           test "$(cat "$RUNNER_TEMP/merge-checker/exit")" = 1
           git status --porcelain --untracked-files=no | wc -l | grep -x 0
-          test "$(git branch --format='%(refname:short)' | sort | tr '\n' ' ')" = 'clean conflict main start '
+          test "$(git branch --format='%(refname:short)' | sort | tr '\n' ' ')" = 'clean conflict main start twice '
+      # git merges main and twice with no conflict; Python would keep only the second test_counts.
+      - name: Name defined twice (must fail)
+        id: twice
+        continue-on-error: true
+        uses: ./merge-checker
+        with:
+          base: main
+          head: twice
+      - name: Check that the name-twice change failed
+        shell: sh
+        env:
+          OUTCOME: ${{ steps.twice.outcome }}
+        run: |
+          set -eu
+          test "$OUTCOME" = failure
+          git merge-tree --write-tree main twice > /dev/null
+          grep '^  suite\.py: CountTests\.test_counts defined 2 times' "$RUNNER_TEMP/merge-checker/check.log"
+          tail -n 1 "$RUNNER_TEMP/merge-checker/check.log" | grep '^merge check: failure: .*suite\.py (CountTests\.test_counts)'
+          test "$(cat "$RUNNER_TEMP/merge-checker/exit")" = 1
