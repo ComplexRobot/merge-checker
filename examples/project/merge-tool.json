@@ -1,0 +1,10 @@
+{
+  "$comment": "Copy to .github/merge-tool.json. Read from main only. resolvers holds names of built-in resolvers, never a command.",
+  "branch_prefix": "agent/",
+  "main_branch": "main",
+  "resolvers": ["weave", "mergiraf"],
+  "test_workflows": [
+    {"file": "tests.yml"},
+    {"file": "test-action.yml", "paths": ["render.py", "action.yml", ".github/workflows/test-action.yml", ".github/test-config.json"]}
+  ]
+}

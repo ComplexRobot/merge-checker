@@ -1,0 +1,76 @@
+# PR check: copy to .github/workflows/pr-check.yml in the project, with examples/project/merge-tool.json as
+# .github/merge-tool.json. It replays an agent's PR onto the newest main, pushes the commit that would land to
+# agent/candidate/pr-<N>-<H12>-<M12> and starts the test workflows on it. It never lands anything.
+# `main` below and in `branches:` is main_branch, `agent/` is branch_prefix: change all three together.
+name: PR check
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number
+        required: true
+      nonce:
+        description: Marker for this run, [A-Za-z0-9-]{1,40}
+        required: true
+
+run-name: PR check ${{ github.event.pull_request.number || inputs.pr }} ${{ inputs.nonce }}
+
+permissions:
+  contents: write
+  actions: write
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  merge:
+    # A first filter only: `merge.py ci run` applies the full guard to what the API says about the PR.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.event.pull_request.head.ref, 'agent/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
+      NONCE: ${{ inputs.nonce }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONSAFEPATH: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      # MERGE_TOOL_PIN_PLACEHOLDER: replace the 40 zeros with the full SHA of the merge-tool commit to use.
+      - id: setup
+        uses: ComplexRobot/merge-tool@0000000000000000000000000000000000000000
+      - id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: merge.py ci run --pr "$PR" --nonce "$NONCE" --record "$RUNNER_TEMP/record.json"
+      # The tool never started (checkout or setup failed): mark the head `error` with the text `setup`.
+      - if: failure() && steps.run.outcome == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$PR" in ''|*[!0-9]*) exit 1 ;; esac
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq 'select(.state == "open" and .base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY and (.head.ref | startswith("agent/"))) | .head.sha')
+          case "$sha" in
+            [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+              gh api "repos/$GITHUB_REPOSITORY/statuses/$sha" -f state=error -f context=merge-step -f description=setup \
+                -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null ;;
+          esac
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: merge-record-pr-${{ github.event.pull_request.number || inputs.pr }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/record.json
+          if-no-files-found: ignore
