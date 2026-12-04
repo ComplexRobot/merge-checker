@@ -32,11 +32,6 @@ class LockTests(unittest.TestCase):
             self.assertEqual(list(t['platforms']), ['linux-x86_64'])
             self.assertIn(f'v{t["version"]}', t['platforms']['linux-x86_64']['url'])
 
-    def test_binary_hashes_match_merge_txt(self):
-        guide = (ROOT / 'MERGE.txt').read_text()
-        for name, t in ST.load_lock(ROOT / 'tools.lock').items():
-            self.assertIn(t['platforms']['linux-x86_64']['binary_sha256'], guide, name)
-
     def test_platform_keys(self):
         self.assertEqual(ST.platform_key('Linux', 'x86_64'), 'linux-x86_64')
         self.assertEqual(ST.platform_key('Linux', 'AMD64'), 'linux-x86_64')
@@ -66,15 +61,12 @@ class SetupToolsTests(TempDirCase):
         return ST.main(['--lock', str(lock), '--archives', str(arch), '--dest', str(self.tmp / 'bin'),
                         '--platform', 'linux-x86_64'] + list(extra))
 
-    def test_install_then_cached_then_check_only_and_github_env(self):
+    def test_install_then_cached(self):
         lock, arch, _ = self.fake()
-        env = self.tmp / 'env'
-        self.assertEqual(self.run_setup(lock, arch, '--github-env', str(env)), 0)
+        self.assertEqual(self.run_setup(lock, arch), 0)
         self.assertTrue((self.tmp / 'bin' / 'fake-bin').stat().st_mode & 0o100)
-        self.assertEqual(env.read_text(), f'MERGE_TOOL_FAKE={self.tmp / "bin" / "fake-bin"}\n')
         (arch / 'tool.tar.gz').unlink()                    # a cached binary needs no archive
         self.assertEqual(self.run_setup(lock, arch), 0)
-        self.assertEqual(self.run_setup(lock, arch, '--check-only'), 0)
         self.assertEqual([p.name for p in (self.tmp / 'bin').iterdir()], ['fake-bin'])
 
     def test_wrong_archive_hash_exits_3_and_installs_nothing(self):
@@ -84,12 +76,12 @@ class SetupToolsTests(TempDirCase):
         self.assertEqual(self.run_setup(lock, arch), 3)
         self.assertFalse((self.tmp / 'bin' / 'fake-bin').exists())
 
-    def test_wrong_binary_hash_exits_3_and_a_changed_binary_fails_check_only(self):
+    def test_wrong_binary_hash_exits_3_and_a_changed_binary_is_fetched_again(self):
         lock, arch, data = self.fake()
         self.assertEqual(self.run_setup(lock, arch), 0)
         (self.tmp / 'bin' / 'fake-bin').write_bytes(b'tampered')
-        self.assertEqual(self.run_setup(lock, arch, '--check-only'), 3)
         self.assertEqual(self.run_setup(lock, arch), 0)    # fetched again and checked
+        self.assertNotEqual((self.tmp / 'bin' / 'fake-bin').read_bytes(), b'tampered')
         data['tools']['fake']['platforms']['linux-x86_64']['binary_sha256'] = '1' * 64
         lock.write_text(json.dumps(data))
         (self.tmp / 'bin' / 'fake-bin').unlink()
@@ -112,19 +104,29 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('secrets.', text)
         self.assertIn("MERGE_TOOL_REQUIRE_BINARIES: '1'", text)
         self.assertIn("-p '*_tests.py'", text)
+        self.assertIn('uses: ./merge-checker', text)
 
     def test_actions_are_pinned_to_major_tags(self):
         for f in ('action.yml', '.github/workflows/selftest.yml'):
             for ref in re.findall(r'uses: (\S+)', (ROOT / f).read_text()):
-                if ref != './':
+                if not ref.startswith('./'):
                     self.assertRegex(ref, r'^actions/[a-z-]+@v\d+$', f)
 
-    def test_action_checks_hashes_on_every_run_and_puts_merge_py_on_path(self):
+    def test_action_needs_no_input_or_token_and_writes_only_its_scratch_folder(self):
         text = (ROOT / 'action.yml').read_text()
         self.assertIn('using: composite', text)
-        self.assertIn('setup_tools.py" --dest "$BIN_DIR" --github-env "$GITHUB_ENV"', text)
-        self.assertIn('echo "$GITHUB_ACTION_PATH" >> "$GITHUB_PATH"', text)
-        self.assertNotIn('if: steps.cache', text)        # the check step never depends on a cache miss
+        self.assertRegex(text, r'(?m)^inputs:\n  base:\n')
+        self.assertEqual(text.count('required: false'), 2)
+        for word in ('token', 'secrets.', 'GITHUB_OUTPUT', 'GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY',
+                     'actions/cache', 'api.github.com', 'curl', 'git push', 'update-ref'):
+            self.assertNotIn(word, text)
+        self.assertIn('setup_tools.py" --dest "$scratch/bin"', text)
+        self.assertIn('--require-hashes --target "$scratch/pylib"', text)
+        self.assertIn('git fetch --quiet --no-tags origin "refs/pull/$PR_NUMBER/head"', text)
+        self.assertIn('merge_check.py" --base "$base" --head "$head"', text)
+        for step in text.split('\n    - ')[1:]:            # inputs and event fields reach a shell only through env
+            if 'run: |' in step:
+                self.assertNotIn('${{', step.split('run: |', 1)[1])
 
 
 if __name__ == '__main__':

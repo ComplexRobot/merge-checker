@@ -1,0 +1,19 @@
+{
+ "what": "the head is already in the history of base, so base..head is empty: success, nothing to replay",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  }
+ ],
+ "head": "base",
+ "expect": {
+  "exit": 0,
+  "nothing": true
+ }
+}

@@ -1,6 +1,4 @@
-# Machine-local folders of the local mode: never committed.
-/state/
+# Binaries installed next to the script for local runs, and Python caches: never committed.
 /bin/
-/projects/
 __pycache__/
 *.pyc

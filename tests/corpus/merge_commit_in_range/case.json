@@ -1,0 +1,31 @@
+{
+ "what": "the PR merged main into its branch: base..head holds a merge commit, which the check cannot replay one commit at a time. Exit 2, never success",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "x",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "x",
+    "main"
+   ]
+  }
+ ],
+ "expect": {
+  "exit": 2,
+  "error": "merge commit"
+ }
+}

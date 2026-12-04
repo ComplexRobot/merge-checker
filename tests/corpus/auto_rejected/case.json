@@ -17,18 +17,12 @@
    ]
   }
  ],
- "needs": [
-  "mergiraf"
- ],
  "expect": {
-  "exit": 3,
+  "exit": 1,
   "conflict_files": [
    "options.py"
   ],
   "blocks": 1,
-  "gate_rejected": "lines differ",
-  "conflicted": [
-   "options.py"
-  ]
+  "gate_rejected": "lines differ"
  }
 }

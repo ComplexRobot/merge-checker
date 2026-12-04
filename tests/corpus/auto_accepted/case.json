@@ -17,24 +17,10 @@
    ]
   }
  ],
- "needs": [
-  "weave"
- ],
  "expect": {
   "exit": 0,
-  "resolvers": [
-   "weave"
-  ],
-  "contains": {
-   "funcs.py": [
-    "def first():",
-    "def from_main():",
-    "def from_pr():",
-    "def last():"
-   ]
-  },
-  "conflicted": [
-   "funcs.py"
-  ]
+  "resolved": {
+   "funcs.py": "weave"
+  }
  }
 }

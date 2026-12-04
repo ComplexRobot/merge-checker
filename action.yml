@@ -1,50 +1,85 @@
-name: merge-tool setup
-description: Sets up Python 3.14 and PyYAML 6.0.3, puts merge.py on PATH, and installs the Weave and Mergiraf binaries pinned in tools.lock, checked by sha256.
+name: Merge checker
+description: Simulates replaying a pull request's commits onto the tip of its base branch with git, then Weave, then Mergiraf, and fails the job when a conflict is left.
 inputs:
-  cache:
-    description: "'true' keeps the checked binaries in the Actions cache, keyed by the hash of tools.lock."
-    default: 'true'
-outputs:
-  bin-dir:
-    description: Folder that holds weave-driver and mergiraf.
-    value: ${{ steps.paths.outputs.bin-dir }}
+  base:
+    description: "Revision to replay onto. Default on a pull request event: refs/remotes/origin/<base branch>, as actions/checkout fetched it."
+    required: false
+    default: ''
+  head:
+    description: "Last commit to replay. Default on a pull request event: the pull request's head commit, fetched from refs/pull/<number>/head when the checkout lacks it."
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v7
+    - id: python
+      uses: actions/setup-python@v7
       with:
         python-version: '3.14'
-    - id: paths
-      shell: bash
-      run: |
-        set -euo pipefail
-        lock=$(sha256sum "$GITHUB_ACTION_PATH/tools.lock" | cut -c1-16)
-        echo "bin-dir=$HOME/.cache/merge-tool/bin-$lock" >> "$GITHUB_OUTPUT"
-        echo "key=merge-tool-bin-$RUNNER_OS-$RUNNER_ARCH-$lock" >> "$GITHUB_OUTPUT"
-    - if: inputs.cache == 'true'
-      uses: actions/cache@v6
-      with:
-        path: ${{ steps.paths.outputs.bin-dir }}
-        key: ${{ steps.paths.outputs.key }}
-    # Runs on a cache hit too: the binaries' sha256 is checked every time, and a wrong one is fetched again.
-    # On a platform without a tools.lock entry it stops here with exit 2.
-    - shell: bash
+    # Everything the action writes goes to $RUNNER_TEMP/merge-checker. setup_tools.py downloads the archives
+    # pinned in tools.lock and checks the sha256 of each archive and binary; on a platform without an entry
+    # it stops. PyYAML (for the gate's YAML parse check) is pinned to PyPI's sha256 of
+    # pyyaml-6.0.3-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+    - name: Install Weave, Mergiraf and PyYAML
+      shell: sh
       env:
-        BIN_DIR: ${{ steps.paths.outputs.bin-dir }}
-        PYTHONDONTWRITEBYTECODE: '1'
-      run: python3 -B "$GITHUB_ACTION_PATH/setup_tools.py" --dest "$BIN_DIR" --github-env "$GITHUB_ENV"
-    # The gate's YAML parse check needs PyYAML; ci merge stops with "setup:" without it. The hash is PyPI's
-    # sha256 of pyyaml-6.0.3-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
-    - shell: bash
-      env:
+        PY: ${{ steps.python.outputs.python-path }}
         PYTHONDONTWRITEBYTECODE: '1'
         PIP_DISABLE_PIP_VERSION_CHECK: '1'
       run: |
-        set -euo pipefail
-        req="$RUNNER_TEMP/merge-tool-requirements.txt"
-        echo 'PyYAML==6.0.3 --hash=sha256:c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5' > "$req"
-        python3 -m pip install --quiet --no-cache-dir --no-deps --only-binary :all: --require-hashes -r "$req"
-        cd "$RUNNER_TEMP"
-        python3 -B -P -c 'import sys, yaml; print("Python", sys.version.split()[0], "PyYAML", yaml.__version__)'
-    - shell: bash
-      run: echo "$GITHUB_ACTION_PATH" >> "$GITHUB_PATH"
+        set -eu
+        scratch="$RUNNER_TEMP/merge-checker"
+        mkdir -p "$scratch"
+        if ! "$PY" -B "$GITHUB_ACTION_PATH/setup_tools.py" --dest "$scratch/bin"; then
+          echo "merge check: error: setup: the Weave and Mergiraf binaries pinned in tools.lock could not be installed"
+          exit 2
+        fi
+        rm -rf "$scratch/pylib"
+        echo 'PyYAML==6.0.3 --hash=sha256:c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5' > "$scratch/requirements.txt"
+        if ! "$PY" -m pip install --quiet --no-cache-dir --no-compile --no-deps --only-binary :all: --require-hashes --target "$scratch/pylib" -r "$scratch/requirements.txt"; then
+          echo "merge check: error: setup: PyYAML 6.0.3 could not be installed"
+          exit 2
+        fi
+    - name: Merge check
+      shell: sh
+      env:
+        PY: ${{ steps.python.outputs.python-path }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PYTHONDONTWRITEBYTECODE: '1'
+      run: |
+        set -eu
+        scratch="$RUNNER_TEMP/merge-checker"
+        base="$INPUT_BASE"
+        head="$INPUT_HEAD"
+        if [ -z "$base" ]; then
+          if [ -z "$BASE_REF" ]; then
+            echo "merge check: error: no base: not a pull request event and no base input"
+            exit 2
+          fi
+          base="refs/remotes/origin/$BASE_REF"
+        fi
+        if [ -z "$head" ]; then
+          if [ -z "$PR_HEAD_SHA" ]; then
+            echo "merge check: error: no head: not a pull request event and no head input"
+            exit 2
+          fi
+          head="$PR_HEAD_SHA"
+          if ! git cat-file -e "$head^{commit}" 2>/dev/null; then
+            if ! git fetch --quiet --no-tags origin "refs/pull/$PR_NUMBER/head"; then
+              echo "merge check: error: could not fetch refs/pull/$PR_NUMBER/head"
+              exit 2
+            fi
+          fi
+        fi
+        rm -f "$scratch/exit"
+        set +e
+        { MERGE_TOOL_WEAVE="$scratch/bin/weave-driver" MERGE_TOOL_MERGIRAF="$scratch/bin/mergiraf" \
+            PYTHONPATH="$scratch/pylib" "$PY" -B "$GITHUB_ACTION_PATH/merge_check.py" --base "$base" --head "$head"
+          echo "$?" > "$scratch/exit"; } 2>&1 | tee "$scratch/check.log"
+        code=$(cat "$scratch/exit")
+        [ -n "$code" ] || code=2
+        exit "$code"

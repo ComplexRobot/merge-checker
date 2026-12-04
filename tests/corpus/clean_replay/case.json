@@ -19,8 +19,6 @@
  ],
  "expect": {
   "exit": 0,
-  "resolvers": [],
-  "replayed": true,
-  "conflicted": []
+  "resolved": {}
  }
 }

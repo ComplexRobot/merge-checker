@@ -20,12 +20,9 @@
  "cwd_checkout": "main",
  "expect": {
   "exit": 0,
-  "resolvers": [
-   "mergiraf"
-  ],
-  "conflicted": [
-   "config.yml"
-  ],
+  "resolved": {
+   "config.yml": "mergiraf"
+  },
   "absent_in_cwd": [
    "RAN-ast.txt",
    "RAN-yaml.txt"

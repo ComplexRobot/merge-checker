@@ -8,38 +8,95 @@ permissions:
   contents: read
 
 jobs:
-  tools:
-    name: Download and check the binaries
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - id: setup
-        uses: ./
-        with:
-          cache: 'false'
-      - name: Check the installed tools
-        env:
-          BIN_DIR: ${{ steps.setup.outputs.bin-dir }}
-        run: |
-          set -euo pipefail
-          python3 -B setup_tools.py --dest "$BIN_DIR" --check-only
-          "$MERGE_TOOL_WEAVE" --version
-          "$MERGE_TOOL_MERGIRAF" --version
-          command -v merge.py
-          merge.py --help > /dev/null
-          python3 -B -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
-          python3 -B -c 'import yaml; assert yaml.__version__ == "6.0.3", yaml.__version__'
-
   tests:
     name: Unit tests and corpus
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: ./
-      - name: Run the tests
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Install the binaries and PyYAML
+        shell: sh
         env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+        run: |
+          set -eu
+          python3 -B setup_tools.py --dest "$RUNNER_TEMP/bin"
+          echo 'PyYAML==6.0.3 --hash=sha256:c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5' > "$RUNNER_TEMP/req.txt"
+          python3 -m pip install --quiet --no-cache-dir --no-compile --no-deps --only-binary :all: --require-hashes --target "$RUNNER_TEMP/pylib" -r "$RUNNER_TEMP/req.txt"
+      - name: Run the tests
+        shell: sh
+        env:
+          MERGE_TOOL_WEAVE: ${{ runner.temp }}/bin/weave-driver
+          MERGE_TOOL_MERGIRAF: ${{ runner.temp }}/bin/mergiraf
           MERGE_TOOL_REQUIRE_BINARIES: '1'
+          PYTHONPATH: ${{ runner.temp }}/pylib
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -B -m unittest discover -s tests -p '*_tests.py' -v
+
+  action:
+    name: Run the action on a clean and a conflicting change
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: merge-checker
+      # A small repo at the workspace root: main and two branches cut from its first commit.
+      # clean adds a file; conflict sets the line main changed to another value.
+      - name: Build a small repo
+        shell: sh
+        env:
+          GIT_AUTHOR_NAME: Self Test
+          GIT_AUTHOR_EMAIL: selftest@example.com
+          GIT_COMMITTER_NAME: Self Test
+          GIT_COMMITTER_EMAIL: selftest@example.com
+        run: |
+          set -eu
+          git init -q -b main .
+          printf 'LIMIT = 20\n' > limits.py
+          git add limits.py
+          git commit -q -m base
+          git branch start
+          printf 'LIMIT = 30\n' > limits.py
+          git commit -q -am 'main raises the limit'
+          git checkout -q -b clean start
+          printf 'Notes.\n' > NOTES.md
+          git add NOTES.md
+          git commit -q -m 'add notes'
+          git checkout -q -b conflict start
+          printf 'LIMIT = 40\n' > limits.py
+          git commit -q -am 'raise the limit further'
+          git checkout -q main
+      - name: Clean change (must pass)
+        uses: ./merge-checker
+        with:
+          base: main
+          head: clean
+      - name: Check the clean run's last line
+        shell: sh
+        run: |
+          set -eu
+          tail -n 1 "$RUNNER_TEMP/merge-checker/check.log" | grep '^merge check: success: 1 commit(s) replayed'
+      - name: Conflicting change (must fail)
+        id: conflict
+        continue-on-error: true
+        uses: ./merge-checker
+        with:
+          base: main
+          head: conflict
+      - name: Check that the conflicting change failed
+        shell: sh
+        env:
+          OUTCOME: ${{ steps.conflict.outcome }}
+        run: |
+          set -eu
+          test "$OUTCOME" = failure
+          grep '^  limits.py: 1 conflict block(s)' "$RUNNER_TEMP/merge-checker/check.log"
+          tail -n 1 "$RUNNER_TEMP/merge-checker/check.log" | grep '^merge check: failure: '
+          test "$(cat "$RUNNER_TEMP/merge-checker/exit")" = 1
+          git status --porcelain --untracked-files=no | wc -l | grep -x 0
+          test "$(git branch --format='%(refname:short)' | sort | tr '\n' ' ')" = 'clean conflict main start '
