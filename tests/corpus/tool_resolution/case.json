@@ -1,0 +1,54 @@
+{
+ "what": "C conflicts with main1 (LIMIT 30 vs 40). The PR branch holds the tool's resolution commit X (parents C and main1, the line Merge-Tool-Resolution: 1, one Resolved-File line) that keeps 40. Main then moved to main2 (other.py). The base is main1 and the replay onto main2 is clean, so the replay alone would look identical; the record names the resolution instead",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main1",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "x",
+   "parents": [
+    "c",
+    "main1"
+   ],
+   "message": "merge-tool: resolve conflicts of c with main1\n\nMerge-Tool-Resolution: 1\nResolved-File: limits.py | agent choice 1=new | sha256=2a8f1274ab72d2e215fb36ee459f328bd7cd6fda3c4f034b965511be38a5e000\n"
+  },
+  {
+   "name": "main2",
+   "parents": [
+    "main1"
+   ]
+  }
+ ],
+ "main": "main2",
+ "head": "x",
+ "original": "c",
+ "expect": {
+  "exit": 0,
+  "resolvers": [],
+  "base": "main1",
+  "replayed": true,
+  "conflicted": [],
+  "resolutions": [
+   [
+    "limits.py",
+    "agent choice 1=new"
+   ]
+  ],
+  "identical": false,
+  "changed_by": {
+   "limits.py": "resolution "
+  }
+ }
+}

@@ -28,6 +28,8 @@ jobs:
           "$MERGE_TOOL_MERGIRAF" --version
           command -v merge.py
           merge.py --help > /dev/null
+          python3 -B -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version'
+          python3 -B -c 'import yaml; assert yaml.__version__ == "6.0.3", yaml.__version__'
 
   tests:
     name: Unit tests and corpus
@@ -35,9 +37,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.14'
       - uses: ./
       - name: Run the tests
         env:

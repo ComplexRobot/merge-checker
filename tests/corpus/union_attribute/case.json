@@ -1,0 +1,35 @@
+{
+ "what": "conflict_left with the line '*.py merge=union' in main's .gitattributes. Plain git takes both lines and reports no conflict; the scratch clone's info/attributes ('* merge') brings the conflict back",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ]
+  }
+ ],
+ "expect": {
+  "exit": 3,
+  "conflict_files": [
+   "limits.py"
+  ],
+  "blocks": 1,
+  "block_text": {
+   "old": "LIMIT = 30\n",
+   "base": "LIMIT = 20\n",
+   "new": "LIMIT = 40\n"
+  },
+  "conflicted": [
+   "limits.py"
+  ]
+ }
+}

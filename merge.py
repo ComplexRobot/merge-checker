@@ -449,7 +449,7 @@ def defs_of(data):
     """py_dups of bytes, or None when they do not parse."""
     try:
         return py_dups(data.decode('utf-8', 'replace') if isinstance(data, bytes) else data)
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
 
@@ -706,32 +706,70 @@ def cmd_conflicts(c, as_json):
 CHOICES = ('old', 'new', 'both', 'both-new-first')
 
 
-def syntax_error(c, kind, label, path):
-    """None, or a message when the completed file does not parse."""
-    name = Path(label).name
-    ext = c.ext_of(label)
-    if ext == '.py':
-        code = 'import ast,sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])'
-        if re.fullmatch(r'test_.*\.py', name):          # never name such a file on a command line
-            r = subprocess.run([sys.executable, '-B', '-c', 'import ast,sys; ast.parse(sys.stdin.read())'],
-                               stdin=open(path), capture_output=True, text=True, env=child_env())
-        else:
-            r = subprocess.run([sys.executable, '-B', '-c', code, str(path)], capture_output=True,
-                               text=True, env=child_env(), stdin=subprocess.DEVNULL)
-    elif ext in ('.yml', '.yaml'):
-        probe = subprocess.run([sys.executable, '-B', '-c', 'import yaml'], capture_output=True, env=child_env())
-        if probe.returncode:
+# Parse checks run in a child Python with -P (the script's folder is not on sys.path) and an empty temporary
+# folder as cwd, so an ast.py or yaml.py in the caller's folder or the repo is never imported. The file comes on
+# stdin, never as a name on the command line. Exit 0 parses, 1 does not parse, 3 PyYAML cannot be imported.
+PARSE_PY = '''import ast, sys
+try:
+    ast.parse(sys.stdin.buffer.read())
+except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
+    sys.exit(f"{e.__class__.__name__}: {e}"[:300])
+'''
+PARSE_YAML = '''import sys
+try:
+    import yaml
+except ImportError as e:
+    print(f"PyYAML cannot be imported: {e}", file=sys.stderr)
+    sys.exit(3)
+try:
+    yaml.safe_load(sys.stdin.buffer)
+except (yaml.YAMLError, ValueError, RecursionError, MemoryError) as e:
+    sys.exit(f"{e.__class__.__name__}: {e}"[:300])
+'''
+PROBE_YAML = 'import yaml; print(yaml.__version__)'
+PARSE_TIMEOUT = 120
+
+
+def py_child(code, stdin=subprocess.DEVNULL, timeout=PARSE_TIMEOUT):
+    """CompletedProcess (text) of `python -B -P -c code` in an empty temporary folder; None on timeout."""
+    with tempfile.TemporaryDirectory(prefix='merge-tool-py-') as cwd:
+        try:
+            return subprocess.run([sys.executable, '-B', '-P', '-c', code], stdin=stdin, capture_output=True,
+                                  text=True, errors='replace', env=child_env(), cwd=cwd, timeout=timeout)
+        except subprocess.TimeoutExpired:
             return None
-        r = subprocess.run([sys.executable, '-B', '-c', 'import yaml,sys; yaml.safe_load(open(sys.argv[1]))',
-                            str(path)], capture_output=True, text=True, env=child_env(), stdin=subprocess.DEVNULL)
+
+
+def pyyaml_version():
+    """PyYAML's version as the parse check's child Python sees it, or None when it cannot import yaml."""
+    r = py_child(PROBE_YAML, timeout=60)
+    return r.stdout.strip() if r is not None and r.returncode == 0 else None
+
+
+def syntax_error(c, kind, label, path):
+    """None, or a message when the completed file does not parse. In ci mode (c.a.strict) a missing PyYAML is
+    a setup error (exit 1), never a pass."""
+    ext = c.ext_of(label)
+    if ext in ('.py', '.yml', '.yaml'):
+        with open(path, 'rb') as f:
+            r = py_child(PARSE_PY if ext == '.py' else PARSE_YAML, stdin=f)
+        if r is None:
+            return f'parse check timed out after {PARSE_TIMEOUT}s'
+        if ext != '.py' and r.returncode == 3:
+            if getattr(c.a, 'strict', False):
+                raise Stop(ERROR, f'setup: {r.stderr.strip()}; the YAML parse check cannot run')
+            say(f'merge: {label}: PyYAML cannot be imported; YAML parse check skipped')
+            return None
     elif ext == '.json':
         try:
-            json.loads(Path(path).read_text())
+            json.loads(Path(path).read_bytes().decode('utf-8'))
             return None
-        except ValueError as e:
-            return f'JSON: {e}'
+        except (ValueError, RecursionError, MemoryError) as e:
+            return f'JSON: {e.__class__.__name__}: {e}'[:300]
     elif ext == '.sh':
-        r = subprocess.run(['sh', '-n', str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        with tempfile.TemporaryDirectory(prefix='merge-tool-sh-') as cwd, open(path, 'rb') as f:
+            r = subprocess.run(['sh', '-n'], stdin=f, capture_output=True, text=True, errors='replace',
+                               env=child_env(), cwd=cwd)
     else:
         return None
     return None if r.returncode == 0 else (r.stderr.strip().splitlines() or ['parse failed'])[-1]
@@ -817,6 +855,14 @@ DEFAULT_RESOLVERS = [
      'command': ['{mergiraf}', 'solve', '--keep-backup=false', '{merged}'], 'result': '{merged}', 'timeout': 300},
 ]
 SAID_MISSING = set()
+BUILTIN_RESOLVERS = {r['name']: r for r in DEFAULT_RESOLVERS}
+
+
+def resolver_binary(c, name):
+    """Path the {weave} / {mergiraf} placeholder of the built-in resolver `name` expands to."""
+    if name == 'weave':
+        return c.a.weave or str(HOME / 'bin' / 'weave-driver')
+    return c.a.mergiraf or str(HOME / 'bin' / 'mergiraf')
 
 
 def load_resolvers(c):
@@ -861,9 +907,9 @@ def accept(c, kind, label, data, versions):
     if c.ext_of(label) == '.py':
         try:
             ast.parse(res)
-        except (SyntaxError, ValueError) as e:
-            return f'does not parse: {e.__class__.__name__}: {e}'
-        dup = new_dups([defs_of(old), defs_of(new)], py_dups(res))
+            dup = new_dups([defs_of(old), defs_of(new)], py_dups(res))
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
+            return f'does not parse: {e.__class__.__name__}: {e}'[:300]
         if dup:
             k, v = next(iter(dup.items()))
             return f'{k} defined {len(v)} times (lines {", ".join(map(str, v))})'
@@ -926,8 +972,8 @@ def first_pass(c, cm, files, phase):
             with tempfile.TemporaryDirectory(prefix='tg-merge-resolve-') as tmp:
                 ph = {'merged': f'{tmp}/merged{ext}', 'base': f'{tmp}/base{ext}', 'old': f'{tmp}/old{ext}',
                       'new': f'{tmp}/new{ext}', 'out': f'{tmp}/out{ext}', 'ext': ext, 'path': f'merged{ext}',
-                      'mergiraf': c.a.mergiraf or str(HOME / 'bin' / 'mergiraf'),
-                      'weave': c.a.weave or str(HOME / 'bin' / 'weave-driver'), 'bin': str(HOME / 'bin'),
+                      'mergiraf': resolver_binary(c, 'mergiraf'),
+                      'weave': resolver_binary(c, 'weave'), 'bin': str(HOME / 'bin'),
                       'home': str(HOME)}
                 Path(ph['merged']).write_bytes(original)
                 for k in ('base', 'old', 'new'):
@@ -935,6 +981,9 @@ def first_pass(c, cm, files, phase):
                 cmd = [str(x).format(**ph) for x in rv['command']]
                 exe = cmd[0] if '/' in cmd[0] else shutil.which(cmd[0])
                 if not exe or not os.access(exe, os.X_OK):
+                    if getattr(c.a, 'strict', False):
+                        raise Stop(ERROR, f'setup: resolver {rv["name"]} has no binary ({cmd[0]}); '
+                                          'ci merge skips no resolver')
                     if (rv['name'], cmd[0]) not in SAID_MISSING:
                         SAID_MISSING.add((rv['name'], cmd[0]))
                         say(f'merge: first pass: {rv["name"]} not found ({cmd[0]}), skipped')
@@ -1834,19 +1883,33 @@ def cmd_init(a):
 # ---- PR mode core: the one commit K that would land for a pull request ----------------
 SETTINGS_FILE = '.github/merge-tool.json'
 SETTINGS_DEFAULTS = {'treat_as': {}, 'identity_check': None, 'committer': None, 'branch_prefix': 'agent/',
-                     'test_workflows': [], 'prune': {'candidate_hours': 24, 'branch_hours': 24, 'stale_pr_days': 7}}
+                     'main_branch': 'main', 'test_workflows': [],
+                     'prune': {'candidate_hours': 24, 'branch_hours': 24, 'stale_pr_days': 7}}
 SETTINGS_KEYS = set(SETTINGS_DEFAULTS) | {'resolvers', '$comment'}
 PERSON_RE = re.compile(r'([^<>\n]*[^<>\s]) <([^<>\s]+)>')
+BRANCH_RE = re.compile(r'(?!-)(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]+(?<![/.])(?<!\.lock)')
+WORKFLOW_RE = re.compile(r'[A-Za-z0-9._-]+\.ya?ml')
+
+
+def _workflow_entry_ok(x):
+    """A test_workflows entry: "file.yml", or {"file": "file.yml", "paths": ["glob", ...]}."""
+    if isinstance(x, str):
+        return bool(WORKFLOW_RE.fullmatch(x))
+    return (isinstance(x, dict) and 'file' in x and set(x) <= {'file', 'paths'} and isinstance(x['file'], str)
+            and bool(WORKFLOW_RE.fullmatch(x['file'])) and ('paths' not in x or (
+                isinstance(x['paths'], list) and x['paths'] and all(
+                    isinstance(p, str) and p and not p.startswith('!') for p in x['paths']))))
 
 
 def project_settings(data, where):
     """Settings from a project's .github/merge-tool.json (bytes; None = no file), defaults filled in.
-    `resolvers` is kept only when the file has it (absent = the default chain, null or [] = no first pass)."""
+    `resolvers` is kept only when the file has it (absent = the default chain, null or [] = no first pass);
+    it holds names of built-in resolvers only, never a command."""
     raw = {}
     if data is not None:
         try:
             raw = json.loads(data.decode('utf-8') if isinstance(data, bytes) else data)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise Stop(REFUSED, f'{where}: not valid JSON ({e})')
         if not isinstance(raw, dict):
             raise Stop(REFUSED, f'{where}: must be a JSON object')
@@ -1861,10 +1924,21 @@ def project_settings(data, where):
             v = dict(s['prune'], **v)
         s[k] = v
     errs = []
-    if 'resolvers' in s and s['resolvers'] is not None and not (
-            isinstance(s['resolvers'], list) and all(isinstance(x, dict) and x.get('name') and x.get('command')
-                                                    for x in s['resolvers'])):
-        errs.append('resolvers must be a list of {name, include, exclude, command, result} or null')
+    rv = s.get('resolvers')
+    if rv is not None:
+        if not isinstance(rv, list):
+            errs.append(f'resolvers must be a list of built-in resolver names {sorted(BUILTIN_RESOLVERS)}, or []')
+        else:
+            for x in rv:
+                if isinstance(x, dict) and 'command' in x:
+                    errs.append(f'resolvers: an entry with "command" is refused ({str(x.get("name"))[:40]!r}): '
+                                f'the settings file names built-in resolvers only; command templates belong '
+                                f'in the machine config of the local mode')
+                elif not (isinstance(x, str) and x in BUILTIN_RESOLVERS):
+                    errs.append(f'resolvers: {str(x)[:40]!r} is not a built-in resolver '
+                                f'{sorted(BUILTIN_RESOLVERS)}')
+            if len(set(map(str, rv))) != len(rv):
+                errs.append('resolvers: a name is listed twice')
     if not (isinstance(s['treat_as'], dict) and all(isinstance(x, str) and x.startswith('.')
                                                     for x in s['treat_as'].values())):
         errs.append('treat_as must map file names to extensions such as ".py"')
@@ -1877,8 +1951,12 @@ def project_settings(data, where):
     bp = s['branch_prefix']
     if not (isinstance(bp, str) and bp.endswith('/') and len(bp) > 1 and ' ' not in bp):
         errs.append('branch_prefix must be a name ending in "/", such as "agent/"')
-    if not (isinstance(s['test_workflows'], list) and all(isinstance(x, str) and x for x in s['test_workflows'])):
-        errs.append('test_workflows must be a list of workflow file names')
+    mb = s['main_branch']
+    if not (isinstance(mb, str) and BRANCH_RE.fullmatch(mb)):
+        errs.append('main_branch must be a branch name such as "main"')
+    if not (isinstance(s['test_workflows'], list) and all(_workflow_entry_ok(x) for x in s['test_workflows'])):
+        errs.append('test_workflows must be a list of workflow file names ("tests.yml") or '
+                    '{"file": "tests.yml", "paths": ["glob", ...]}')
     pr = s['prune']
     if not (isinstance(pr, dict) and set(pr) <= set(SETTINGS_DEFAULTS['prune']) and all(
             isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in pr.values())):
@@ -1886,6 +1964,39 @@ def project_settings(data, where):
     if errs:
         raise Stop(REFUSED, f'{where}: ' + '; '.join(errs))
     return s
+
+
+def path_glob(pattern):
+    """A compiled regex for a path filter as GitHub writes them: ** any depth, * and ? within one name."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith('**/', i):
+            out.append('(?:.*/)?')
+            i += 3
+        elif pattern.startswith('**', i):
+            out.append('.*')
+            i += 2
+        elif pattern[i] == '*':
+            out.append('[^/]*')
+            i += 1
+        elif pattern[i] == '?':
+            out.append('[^/]')
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile(''.join(out))
+
+
+def needed_workflows(s, files):
+    """Workflow files of s['test_workflows'] that a change of `files` needs: entries without paths always,
+    entries with paths when one of `files` matches one of them."""
+    out = []
+    for x in s['test_workflows']:
+        name, paths = (x, None) if isinstance(x, str) else (x['file'], x.get('paths'))
+        if paths is None or any(path_glob(p).fullmatch(f) for p in paths for f in files):
+            out.append(name)
+    return out
 
 
 def commit_parts(c, rev):
@@ -1928,22 +2039,135 @@ def landing_message(c, original, base, head):
     return msg, src
 
 
+SKIP_CI_RE = re.compile(rb'\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]', re.I)
+SKIP_CHECKS_RE = re.compile(rb'(?im)^[ \t]*skip-checks[ \t]*:')
+RESOLUTION_RE = re.compile(rb'(?m)^Merge-Tool-Resolution: 1[ \t]*$')
+RESOLVED_FILE_RE = re.compile(r'Resolved-File: (\S(?:.*\S)?) \| (\S(?:.*\S)?) \| sha256=([0-9a-f]{64})')
+# Written to the scratch clone's info/attributes before any checkout. info/attributes wins over every
+# .gitattributes, so a line in the project cannot switch conflicts off (merge=union), run a filter, expand
+# $Id$, convert line ends or encodings, or change the conflict marker size the tool looks for.
+CLONE_ATTRIBUTES = '* merge -filter -ident -text -working-tree-encoding !conflict-marker-size\n'
+LOCK_FILE = Path(__file__).resolve().parent / 'tools.lock'
+TOKEN_VARS = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN')
+
+
+def platform_key():
+    """tools.lock's platform key of this machine, such as linux-x86_64 (as setup_tools.py computes it)."""
+    import platform
+    machine = platform.machine().lower()
+    machine = {'amd64': 'x86_64', 'x64': 'x86_64', 'arm64': 'aarch64'}.get(machine, machine)
+    return f'{platform.system().lower()}-{machine}'
+
+
+def ci_setup(c, chain):
+    """(versions for the record, [problems]). ci merge fails closed: PyYAML must import in the parse check's
+    child Python, and every resolver of the chain needs its binary with the sha256 that tools.lock pins.
+    A binary runs (--version) only after its hash matched."""
+    import platform
+    v = {'merge.py': sha256(Path(__file__).resolve()), 'python': platform.python_version(),
+         'pyyaml': pyyaml_version(), 'git': c.out('--version').replace('git version ', ''),
+         'platform': platform_key(), 'resolvers': list(chain)}
+    problems = []
+    if v['pyyaml'] is None:
+        problems.append(f'PyYAML cannot be imported by {sys.executable}')
+    try:
+        lock = json.loads(LOCK_FILE.read_text())['tools']
+    except (OSError, ValueError, KeyError) as e:
+        lock = {}
+        problems.append(f'cannot read {LOCK_FILE.name}: {e}')
+    for name in ('weave', 'mergiraf'):
+        path = resolver_binary(c, name)
+        got = sha256(path) if os.path.isfile(path) else None
+        want = ((lock.get(name) or {}).get('platforms') or {}).get(v['platform'], {}).get('binary_sha256')
+        v[f'{name}_sha256'] = got
+        v[name] = 'missing' if got is None else 'not run: sha256 differs from tools.lock'
+        if got is not None and got == want:
+            try:
+                r = subprocess.run([path, '--version'], capture_output=True, text=True, timeout=30,
+                                   stdin=subprocess.DEVNULL, env=child_env())
+                v[name] = (r.stdout.strip() or r.stderr.strip())[:80]
+            except (OSError, subprocess.TimeoutExpired) as e:
+                v[name] = f'--version failed: {e.__class__.__name__}'
+        if name not in chain:
+            continue
+        if got is None or not os.access(path, os.X_OK):
+            problems.append(f'resolver {name} has no binary at {path}')
+        elif not want:
+            problems.append(f'{LOCK_FILE.name} has no {name} entry for {v["platform"]}')
+        elif got != want:
+            problems.append(f'{name} binary {path} has sha256 {got}, {LOCK_FILE.name} says {want}')
+    return v, problems
+
+
+def changed_names(c, a, b):
+    """Paths that differ between commits a and b (no rename detection)."""
+    out = c.git('diff', '--name-only', '-z', '--no-renames', a, b).stdout
+    return [n for n in out.split('\0') if n]
+
+
+def odd_entries(c, a, b):
+    """Paths of a..b that add or alter a symlink (120000) or a submodule (160000)."""
+    out = c.git('diff', '--raw', '-z', '--no-renames', '--no-abbrev', a, b).stdout.split('\0')
+    bad = []
+    for meta, path in zip(out[0::2], out[1::2]):
+        parts = meta.lstrip(':').split()
+        if len(parts) >= 5 and parts[4] != 'D' and {parts[0], parts[1]} & {'120000', '160000'}:
+            kind = 'submodule' if '160000' in (parts[0], parts[1]) else 'symlink'
+            bad.append(f'{path} ({kind}, mode {parts[0]} -> {parts[1]})')
+    return bad
+
+
+def skip_ci_text(msg):
+    """The skip-ci text a message holds, or None. GitHub skips push workflows for such a commit."""
+    m = SKIP_CI_RE.search(msg) or SKIP_CHECKS_RE.search(msg)
+    return m.group(0).decode('utf-8', 'replace').strip() if m else None
+
+
+def resolution_commits(c, base, head, main):
+    """[{commit, file, how, sha256}] from the merge commits of base..head. A commit with more than one parent
+    is accepted only as a resolution commit: two parents, the line `Merge-Tool-Resolution: 1`, and a second
+    parent that is in main's history. Anything else is refused."""
+    out = []
+    for x in c.out('rev-list', '--reverse', '--min-parents=2', f'{base}..{head}').split():
+        parents = c.ident(x)['parents']
+        msg = commit_parts(c, x)[1]
+        if len(parents) != 2 or not RESOLUTION_RE.search(msg):
+            raise Stop(REFUSED, f'head {head[:12]} holds the merge commit {x[:12]} with {len(parents)} parents '
+                                'that is not a resolution commit of the merge tool (no line '
+                                '"Merge-Tool-Resolution: 1"); a PR holds single-parent commits and the '
+                                'tool\'s resolution commits only')
+        if c.git('merge-base', '--is-ancestor', parents[1], main, check=False).returncode:
+            raise Stop(REFUSED, f'resolution commit {x[:12]}: its second parent {parents[1][:12]} is not in the '
+                                f'history of main {main[:12]}')
+        for line in msg.decode('utf-8', 'replace').splitlines():
+            if not line.startswith('Resolved-File:'):
+                continue
+            m = RESOLVED_FILE_RE.fullmatch(line.rstrip())
+            if not m:
+                raise Stop(REFUSED, f'resolution commit {x[:12]}: malformed line {line[:120]!r}; expected '
+                                    '"Resolved-File: <path> | <how> | sha256=<64 hex>"')
+            out.append({'commit': x, 'file': m.group(1), 'how': m.group(2), 'sha256': m.group(3)})
+    return out
+
+
 def ci_merge(a):
     """`merge.py ci merge`: replay the PR change (base..head) onto main in a scratch clone and build K.
-    Exit 0 K built, 1 error, 2 refused, 3 conflict left, 6 K failed its own checks, 13 a name defined
-    twice. The record (JSON) goes to --json; stdout gets K on exit 0 unless --json is '-'."""
+    Exit 0 K built, 1 error (a setup problem says `setup:`), 2 refused, 3 conflict left, 6 K failed its own
+    checks, 13 a name defined twice. The record (JSON) goes to --json; stdout gets K on exit 0 unless --json
+    is '-'."""
     global SAY_FILE, LOG
     SAY_FILE = sys.stderr
     for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR',
-              'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'):
-        os.environ.pop(k, None)                   # every git call names its repo with -C
+              'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE') + TOKEN_VARS:
+        os.environ.pop(k, None)                   # every git call names its repo with -C; no token reaches a child
     t0 = now()
     temp = not a.work
     work = Path(a.work).resolve() if a.work else Path(tempfile.mkdtemp(prefix='merge-tool-ci-'))
     rec = {'schema': 1, 'kind': 'pr-candidate', 'status': None, 'exit': None, 'message': None,
            'main': None, 'head': None, 'original': None, 'base': None, 'change': None, 'k': None,
            'replayed': None, 'message_from': None, 'subject': None, 'author': None, 'committer': None,
-           'settings_from': None, 'settings': None, 'versions': None, 'audit': None, 'conflicted': [],
+           'settings_from': None, 'settings': None, 'versions': None, 'audit': None, 'resolutions': [],
+           'files': None, 'tests_needed': None, 'conflicted': [],
            'auto_resolved': [], 'gate': [], 'choices': [], 'names': None, 'conflicts': [], 'ref': None,
            'work': None if temp else str(work), 'started': iso(t0), 'seconds': None}
     code = OK
@@ -1975,6 +2199,12 @@ def ci_merge(a):
 
 def _ci_merge(a, work, rec):
     global LOG
+    settings_from = getattr(a, 'settings_from', None)
+    if a.config and os.environ.get('GITHUB_ACTIONS') == 'true':
+        raise Stop(REFUSED, '--config is refused when GITHUB_ACTIONS=true: in a workflow the settings come '
+                            'from the settings commit (--settings-from, default --main), never from a file')
+    if a.config and settings_from:
+        raise Stop(REFUSED, '--config and --settings-from exclude each other')
     src = Path(a.repo or '.').resolve()
     r = subprocess.run(['git', '-C', str(src), 'rev-parse', '--git-dir'], capture_output=True, text=True,
                        env=child_env(), stdin=subprocess.DEVNULL)
@@ -1987,42 +2217,74 @@ def _ci_merge(a, work, rec):
                        capture_output=True, text=True, env=child_env(), stdin=subprocess.DEVNULL)
     if r.returncode:
         raise Stop(ERROR, f'git clone of {src} failed: {scrub(r.stderr.strip())}')
-    ns = argparse.Namespace(no_github=True, checks_cmd=None, mergiraf=a.mergiraf, weave=a.weave)
+    ns = argparse.Namespace(no_github=True, checks_cmd=None, mergiraf=a.mergiraf, weave=a.weave, strict=True)
     c = Ctx(ns, {'repo': str(clone)}, 'ci')
+    attrs = c.git_path('info/attributes')        # before any checkout
+    attrs.parent.mkdir(parents=True, exist_ok=True)
+    attrs.write_text(CLONE_ATTRIBUTES)
     sha = {}
-    for key, rev in (('main', a.main), ('head', a.head), ('original', a.original)):
+    for key, rev in (('main', a.main), ('head', a.head), ('original', a.original),
+                     ('settings-from', settings_from)):
+        if rev is None:
+            continue
         r = c.git('rev-parse', '--verify', '-q', f'{rev}^{{commit}}', check=False)
         if r.returncode:
             raise Stop(REFUSED, f'--{key} {rev}: no such commit in {src}')
-        sha[key] = rec[key] = r.stdout.strip()
-    M, H, C = sha['main'], sha['head'], sha['original']
-    if len(c.ident(C)['parents']) != 1:
-        raise Stop(REFUSED, f'original {C[:12]} has {len(c.ident(C)["parents"])} parents; it must have one')
-    if c.git('merge-base', '--is-ancestor', C, H, check=False).returncode:
-        raise Stop(REFUSED, f'original {C[:12]} is not in the history of head {H[:12]}')
+        sha[key] = r.stdout.strip()
+        if key in rec:
+            rec[key] = sha[key]
+    M, H = sha['main'], sha['head']
     if c.git('merge-base', '--is-ancestor', H, M, check=False).returncode == 0:
         raise Stop(REFUSED, f'head {H[:12]} is already in main {M[:12]}')
+    if 'original' in sha:
+        C = sha['original']
+    else:                                         # the oldest commit of head's first-parent chain not in main
+        chain = c.out('rev-list', '--first-parent', H, '--not', M).split()
+        C = rec['original'] = chain[-1]
+        say(f'merge: ci merge: original {C[:12]}: the commit on the first-parent chain of head {H[:12]} '
+            f'whose parent is in main')
+    parents = c.ident(C)['parents']
+    if len(parents) != 1:
+        raise Stop(REFUSED, f'original {C[:12]} has {len(parents)} parents; it must have one')
+    if c.git('merge-base', '--is-ancestor', C, H, check=False).returncode:
+        raise Stop(REFUSED, f'original {C[:12]} is not in the history of head {H[:12]}')
+    if c.git('merge-base', '--is-ancestor', parents[0], M, check=False).returncode:
+        raise Stop(REFUSED, f'the parent {parents[0][:12]} of original {C[:12]} is not in the history of main '
+                            f'{M[:12]}: the PR would carry commits that are not on main into one commit')
     bases = c.out('merge-base', '--all', M, H).split() if c.git('merge-base', M, H, check=False).stdout.strip() else []
     if len(bases) != 1:
         raise Stop(REFUSED, f'head {H[:12]} and main {M[:12]} have {len(bases)} merge bases; exactly one is needed')
     base = rec['base'] = bases[0]
+    odd = odd_entries(c, base, H)
+    if odd:
+        raise Stop(REFUSED, f'the change {base[:12]}..{H[:12]} adds or alters a symlink or submodule: '
+                            + ', '.join(odd[:10]))
+    rec['resolutions'] = resolution_commits(c, base, H, M)
     if a.config:
         where, data = a.config, Path(a.config).read_bytes()
     else:
-        where, data = f'{M[:12]}:{SETTINGS_FILE}', blob_at(c, f'{M}:{SETTINGS_FILE}')
+        S_FROM = sha.get('settings-from', M)
+        where, data = f'{S_FROM[:12]}:{SETTINGS_FILE}', blob_at(c, f'{S_FROM}:{SETTINGS_FILE}')
     s = project_settings(data, where)
-    rec['settings_from'] = where if data is not None else 'defaults (no settings file in main)'
+    rec['settings_from'] = where if data is not None else \
+        f'defaults (no settings file in {sha["settings-from"][:12] if "settings-from" in sha else "main"})'
     rec['settings'] = s
-    cfg = {'repo': str(clone), 'treat_as': s['treat_as'], 'identity_check': s['identity_check']}
-    if 'resolvers' in s:
-        cfg['resolvers'] = s['resolvers'] if s['resolvers'] is not None else []
+    names = list(BUILTIN_RESOLVERS) if 'resolvers' not in s else (s['resolvers'] or [])
+    cfg = {'repo': str(clone), 'treat_as': s['treat_as'], 'identity_check': s['identity_check'],
+           'resolvers': [BUILTIN_RESOLVERS[n] for n in names]}
     c = Ctx(ns, cfg, 'ci')
     c.state_dir, c.state_file, c.lock_file = state, state / 'ci-state.json', state / 'ci.lock'
-    rec['versions'] = tool_versions(c)
+    rec['versions'], problems = ci_setup(c, names)
+    if problems:
+        raise Stop(ERROR, 'setup: ' + '; '.join(problems))
     hdr, _ = commit_parts(c, C)
     author = person_env('author', hdr['author'])
     msg, rec['message_from'] = landing_message(c, C, base, H)
     rec['subject'] = msg.decode('utf-8', 'replace').split('\n', 1)[0]
+    skip = skip_ci_text(msg)
+    if skip:
+        raise Stop(REFUSED, f'the landing message (from {rec["message_from"][:12]}) holds {skip!r}: on main it '
+                            'would stop the push workflows; change the message with an amend! commit')
     who = s['committer'] or (s['identity_check'] or {}).get('committer')
     if who:
         m = PERSON_RE.fullmatch(who)
@@ -2086,11 +2348,23 @@ def _ci_merge(a, work, rec):
             errs.append('message differs from the one chosen')
         if kh['tree'].decode() != tree:
             errs.append('tree differs from the replayed tree')
+        rec['files'] = changed_names(c, M, K)
+        extra = sorted(set(rec['files']) - set(changed_names(c, base, H)))
+        if extra:
+            errs.append(f'K changes {len(extra)} file(s) the PR does not change: {", ".join(extra[:10])}')
         errs += identity_errors(c, c.ident(K))
         if errs:
             raise Stop(VERIFY, f'K {K[:12]} failed its checks:\n  ' + '\n  '.join(errs))
+        rec['tests_needed'] = needed_workflows(s, rec['files'])
         rec['k'] = K
-        rec['audit'] = audit_commit(c, cm)
+        rec['audit'] = au = audit_commit(c, cm)
+        if rec['resolutions']:                    # a resolution inside the head changed the builder's lines
+            au['identical'] = False
+            po, pk = file_patches(c, C), file_patches(c, K)
+            for x in rec['resolutions']:
+                au['changed'].append({'file': x['file'], 'by': f'resolution {x["commit"][:12]}: {x["how"]}'})
+                au['file_diffs'].setdefault(x['file'], {'builder': strip_index(po.get(x['file'], b'')),
+                                                        'replayed': strip_index(pk.get(x['file'], b''))})
         if a.ref:
             c.git('update-ref', 'refs/merge-tool/k', K)
             r = subprocess.run(['git', '-C', str(src), 'fetch', '--quiet', '--no-tags', str(clone),
@@ -2100,14 +2374,37 @@ def _ci_merge(a, work, rec):
                 raise Stop(ERROR, f'storing K as {a.ref} in {src} failed: {scrub(r.stderr.strip())}')
             rec['ref'] = a.ref
         say(f'merge: ci merge: K {K} on main {M[:12]} ('
-            + ('identical to the PR change' if rec['audit']['identical'] else
-               'CHANGED IN REPLAY: ' + ', '.join(f'{x["file"]} by {x["by"]}' for x in rec['audit']['changed']))
+            + ('identical to the PR change' if au['identical'] else
+               'CHANGED IN REPLAY: ' + ', '.join(f'{x["file"]} by {x["by"]}' for x in au['changed']))
             + ')')
         return OK
     finally:
         for k in ('conflicted', 'auto_resolved', 'gate', 'choices'):
             rec[k] = cm.get(k, [])
         rec['names'] = cm.get('names')
+
+
+def ci_parser_compat(mod):
+    """mt_ci.py as of 4766267 requires --original and has no --settings-from. When its `ci merge` parser
+    lacks either, add them, so the core's interface is reachable whichever mt_ci.py is installed."""
+    make = mod.parser
+    if getattr(make, 'merge_compat', False):
+        return
+
+    def parser():
+        p = make()
+        for act in p._actions:
+            if isinstance(act, argparse._SubParsersAction) and 'merge' in act.choices:
+                m = act.choices['merge']
+                opts = m._option_string_actions
+                if '--original' in opts:
+                    opts['--original'].required = False
+                if '--settings-from' not in opts:
+                    m.add_argument('--settings-from', metavar='SHA',
+                                   help='read .github/merge-tool.json from this commit (default: --main)')
+        return p
+    parser.merge_compat = True
+    mod.parser = parser
 
 
 GROUPS = {'ci': 'mt_ci', 'pr': 'mt_pr'}
@@ -2136,7 +2433,10 @@ def main(argv=None):
         if here not in sys.path:
             sys.path.insert(0, here)
         import importlib
-        return importlib.import_module(grp[0]).main(grp[1], core=sys.modules[__name__], project=grp[2])
+        mod = importlib.import_module(grp[0])
+        if grp[0] == 'mt_ci':
+            ci_parser_compat(mod)
+        return mod.main(grp[1], core=sys.modules[__name__], project=grp[2])
     p = argparse.ArgumentParser(description='Replay builder commits onto a project branch; see MERGE.txt.')
     p.add_argument('commits', nargs='*', metavar='SHA[=HANDOVER_DIR]',
                    help='commits in replay order; or: init | conflicts [--json] | resolve FILE N=CHOICE ...')

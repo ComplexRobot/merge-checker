@@ -1,0 +1,27 @@
+{
+ "what": "the PR changes app.py and adds docs/passwd, a symlink to /etc/passwd. The tool reads and writes files by path and would follow it out of the clone: refused",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ],
+   "links": {
+    "docs/passwd": "/etc/passwd"
+   }
+  }
+ ],
+ "expect": {
+  "exit": 2,
+  "refused": "symlink"
+ }
+}

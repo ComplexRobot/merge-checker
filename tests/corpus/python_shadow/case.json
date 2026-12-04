@@ -1,0 +1,34 @@
+{
+ "what": "the tree has ast.py and yaml.py at its root, and the run's cwd is a checkout of main. main and the PR add different keys at one place of config.yml; mergiraf merges them and the gate parses the YAML in a child Python. Neither file may be imported: the PyYAML probe and the parse check run with -P in an empty folder",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ]
+  }
+ ],
+ "cwd_checkout": "main",
+ "expect": {
+  "exit": 0,
+  "resolvers": [
+   "mergiraf"
+  ],
+  "conflicted": [
+   "config.yml"
+  ],
+  "absent_in_cwd": [
+   "RAN-ast.txt",
+   "RAN-yaml.txt"
+  ]
+ }
+}

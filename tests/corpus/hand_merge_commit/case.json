@@ -1,5 +1,5 @@
 {
- "what": "C conflicts with main1 (LIMIT 30 vs 40). The PR branch holds a resolution commit X with parents C and main1 that keeps 40. Main then moved to main2 (other.py). The base is main1, the replay of X's change onto main2 is clean, and K keeps C's message",
+ "what": "as tool_resolution, but X is a merge commit made by hand (git merge main1), with no Merge-Tool-Resolution line. A PR may hold the tool's resolution commits only: refused",
  "commits": [
   {
    "name": "base"
@@ -21,7 +21,8 @@
    "parents": [
     "c",
     "main1"
-   ]
+   ],
+   "message": "Merge branch 'main' into agent/limits\n"
   },
   {
    "name": "main2",
@@ -34,10 +35,7 @@
  "head": "x",
  "original": "c",
  "expect": {
-  "exit": 0,
-  "resolvers": [],
-  "base": "main1",
-  "replayed": true,
-  "conflicted": []
+  "exit": 2,
+  "refused": "not a resolution commit"
  }
 }

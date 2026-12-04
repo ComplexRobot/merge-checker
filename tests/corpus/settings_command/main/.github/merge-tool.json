@@ -1,0 +1,16 @@
+{
+ "resolvers": [
+  {
+   "name": "probe",
+   "include": [
+    "*.py"
+   ],
+   "result": "{out}",
+   "command": [
+    "sh",
+    "-c",
+    "touch RAN-probe.txt"
+   ]
+  }
+ ]
+}

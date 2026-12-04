@@ -1,0 +1,25 @@
+{
+ "what": "a clean change whose message holds [skip ci]. The tests on the candidate are dispatched and ignore it, but on main it would stop every push workflow: refused",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ],
+   "message": "Raise APP [skip ci]\n\nIts body, kept on K.\n"
+  }
+ ],
+ "expect": {
+  "exit": 2,
+  "refused": "[skip ci]"
+ }
+}

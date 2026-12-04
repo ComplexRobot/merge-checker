@@ -1,5 +1,5 @@
 name: merge-tool setup
-description: Puts merge.py on PATH and installs the Weave and Mergiraf binaries pinned in tools.lock, checked by sha256.
+description: Sets up Python 3.14 and PyYAML 6.0.3, puts merge.py on PATH, and installs the Weave and Mergiraf binaries pinned in tools.lock, checked by sha256.
 inputs:
   cache:
     description: "'true' keeps the checked binaries in the Actions cache, keyed by the hash of tools.lock."
@@ -11,6 +11,9 @@ outputs:
 runs:
   using: composite
   steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
     - id: paths
       shell: bash
       run: |
@@ -24,10 +27,24 @@ runs:
         path: ${{ steps.paths.outputs.bin-dir }}
         key: ${{ steps.paths.outputs.key }}
     # Runs on a cache hit too: the binaries' sha256 is checked every time, and a wrong one is fetched again.
+    # On a platform without a tools.lock entry it stops here with exit 2.
     - shell: bash
       env:
         BIN_DIR: ${{ steps.paths.outputs.bin-dir }}
         PYTHONDONTWRITEBYTECODE: '1'
       run: python3 -B "$GITHUB_ACTION_PATH/setup_tools.py" --dest "$BIN_DIR" --github-env "$GITHUB_ENV"
+    # The gate's YAML parse check needs PyYAML; ci merge stops with "setup:" without it. The hash is PyPI's
+    # sha256 of pyyaml-6.0.3-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+    - shell: bash
+      env:
+        PYTHONDONTWRITEBYTECODE: '1'
+        PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      run: |
+        set -euo pipefail
+        req="$RUNNER_TEMP/merge-tool-requirements.txt"
+        echo 'PyYAML==6.0.3 --hash=sha256:c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5' > "$req"
+        python3 -m pip install --quiet --no-cache-dir --no-deps --only-binary :all: --require-hashes -r "$req"
+        cd "$RUNNER_TEMP"
+        python3 -B -P -c 'import sys, yaml; print("Python", sys.version.split()[0], "PyYAML", yaml.__version__)'
     - shell: bash
       run: echo "$GITHUB_ACTION_PATH" >> "$GITHUB_PATH"
