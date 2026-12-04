@@ -53,11 +53,12 @@ def scrub(text):
 
 
 LOG = None
+SAY_FILE = None                                   # None = stdout; `ci` commands send progress to stderr
 
 
 def say(*parts):
     line = scrub(' '.join(str(p) for p in parts))
-    print(line, flush=True)
+    print(line, flush=True, file=SAY_FILE or sys.stdout)
     if LOG:
         with open(LOG, 'a') as f:
             f.write(line + '\n')
@@ -663,7 +664,8 @@ def text(lines):
     return b''.join(lines).decode('utf-8', 'replace')
 
 
-def cmd_conflicts(c, as_json):
+def conflict_report(c):
+    """[{file, where, path, blocks: [{n, lines, old, base, new}]}] for every file with conflict blocks."""
     out = []
     for label, kind, path in conflict_files(c):
         lines, blocks = file_blocks(path)
@@ -673,6 +675,11 @@ def cmd_conflicts(c, as_json):
             bl.append({'n': n, 'lines': [b['start'] + 1, b['end'] + 1], 'old': text(old),
                        'base': None if base is None else text(base), 'new': text(new)})
         out.append({'file': label, 'where': kind, 'path': str(path), 'blocks': bl})
+    return out
+
+
+def cmd_conflicts(c, as_json):
+    out = conflict_report(c)
     if as_json:
         print(json.dumps({'files': out}, indent=1))
         return OK
@@ -1824,7 +1831,312 @@ def cmd_init(a):
     return OK
 
 
+# ---- PR mode core: the one commit K that would land for a pull request ----------------
+SETTINGS_FILE = '.github/merge-tool.json'
+SETTINGS_DEFAULTS = {'treat_as': {}, 'identity_check': None, 'committer': None, 'branch_prefix': 'agent/',
+                     'test_workflows': [], 'prune': {'candidate_hours': 24, 'branch_hours': 24, 'stale_pr_days': 7}}
+SETTINGS_KEYS = set(SETTINGS_DEFAULTS) | {'resolvers', '$comment'}
+PERSON_RE = re.compile(r'([^<>\n]*[^<>\s]) <([^<>\s]+)>')
+
+
+def project_settings(data, where):
+    """Settings from a project's .github/merge-tool.json (bytes; None = no file), defaults filled in.
+    `resolvers` is kept only when the file has it (absent = the default chain, null or [] = no first pass)."""
+    raw = {}
+    if data is not None:
+        try:
+            raw = json.loads(data.decode('utf-8') if isinstance(data, bytes) else data)
+        except ValueError as e:
+            raise Stop(REFUSED, f'{where}: not valid JSON ({e})')
+        if not isinstance(raw, dict):
+            raise Stop(REFUSED, f'{where}: must be a JSON object')
+    bad = sorted(set(raw) - SETTINGS_KEYS)
+    if bad:
+        raise Stop(REFUSED, f'{where}: unknown key(s) {bad}; known: {sorted(SETTINGS_KEYS - {"$comment"})}')
+    s = json.loads(json.dumps(SETTINGS_DEFAULTS))
+    for k, v in raw.items():
+        if k == '$comment':
+            continue
+        if k == 'prune' and isinstance(v, dict):
+            v = dict(s['prune'], **v)
+        s[k] = v
+    errs = []
+    if 'resolvers' in s and s['resolvers'] is not None and not (
+            isinstance(s['resolvers'], list) and all(isinstance(x, dict) and x.get('name') and x.get('command')
+                                                    for x in s['resolvers'])):
+        errs.append('resolvers must be a list of {name, include, exclude, command, result} or null')
+    if not (isinstance(s['treat_as'], dict) and all(isinstance(x, str) and x.startswith('.')
+                                                    for x in s['treat_as'].values())):
+        errs.append('treat_as must map file names to extensions such as ".py"')
+    ic = s['identity_check']
+    if ic is not None and not (isinstance(ic, dict) and set(ic) <= {'author', 'committer'} and all(
+            isinstance(x, str) and PERSON_RE.fullmatch(x) for x in ic.values())):
+        errs.append('identity_check must be null or {"author": "Name <email>", "committer": "Name <email>"}')
+    if s['committer'] is not None and not (isinstance(s['committer'], str) and PERSON_RE.fullmatch(s['committer'])):
+        errs.append('committer must be null or "Name <email>"')
+    bp = s['branch_prefix']
+    if not (isinstance(bp, str) and bp.endswith('/') and len(bp) > 1 and ' ' not in bp):
+        errs.append('branch_prefix must be a name ending in "/", such as "agent/"')
+    if not (isinstance(s['test_workflows'], list) and all(isinstance(x, str) and x for x in s['test_workflows'])):
+        errs.append('test_workflows must be a list of workflow file names')
+    pr = s['prune']
+    if not (isinstance(pr, dict) and set(pr) <= set(SETTINGS_DEFAULTS['prune']) and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in pr.values())):
+        errs.append(f'prune must be an object with positive numbers for {sorted(SETTINGS_DEFAULTS["prune"])}')
+    if errs:
+        raise Stop(REFUSED, f'{where}: ' + '; '.join(errs))
+    return s
+
+
+def commit_parts(c, rev):
+    """(headers {name: value bytes}, raw message bytes) of a commit object, read with cat-file."""
+    raw = gitb(c, 'cat-file', 'commit', rev)
+    if not raw:
+        raise Stop(ERROR, f'cannot read commit {rev}')
+    head, _, msg = raw.partition(b'\n\n')
+    hdr = {}
+    for line in head.split(b'\n'):
+        if line[:1] != b' ' and b' ' in line:
+            k, _, v = line.partition(b' ')
+            hdr.setdefault(k.decode(), v)
+    return hdr, msg
+
+
+def person_env(kind, value):
+    """GIT_<KIND>_NAME/EMAIL/DATE from an `author`/`committer` header value (bytes)."""
+    m = re.fullmatch(rb'(.*) <(.*)> (\d+) ([+-]\d{4})', value)
+    if not m:
+        raise Stop(ERROR, f'cannot parse {kind} {value[:80]!r}')
+    k = kind.upper()
+    return {f'GIT_{k}_NAME': m.group(1).decode('utf-8', 'replace'), f'GIT_{k}_EMAIL': m.group(2).decode(),
+            f'GIT_{k}_DATE': f'@{m.group(3).decode()} {m.group(4).decode()}'}
+
+
+def landing_message(c, original, base, head):
+    """(message bytes, sha it came from): the original's message, or the newest `amend! ` commit's new
+    message between base and head (as git's autosquash: first line and the blank lines after it dropped)."""
+    msg, src = commit_parts(c, original)[1], original
+    for sha in c.out('rev-list', '--reverse', f'{base}..{head}').split():
+        if sha == original:
+            continue
+        m = commit_parts(c, sha)[1]
+        if m.startswith(b'amend! '):
+            new = m.partition(b'\n')[2].lstrip(b'\n')
+            if not new.strip():
+                raise Stop(REFUSED, f'amend! commit {sha[:12]} holds no new message')
+            msg, src = new, sha
+    return msg, src
+
+
+def ci_merge(a):
+    """`merge.py ci merge`: replay the PR change (base..head) onto main in a scratch clone and build K.
+    Exit 0 K built, 1 error, 2 refused, 3 conflict left, 6 K failed its own checks, 13 a name defined
+    twice. The record (JSON) goes to --json; stdout gets K on exit 0 unless --json is '-'."""
+    global SAY_FILE, LOG
+    SAY_FILE = sys.stderr
+    for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_COMMON_DIR',
+              'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'):
+        os.environ.pop(k, None)                   # every git call names its repo with -C
+    t0 = now()
+    temp = not a.work
+    work = Path(a.work).resolve() if a.work else Path(tempfile.mkdtemp(prefix='merge-tool-ci-'))
+    rec = {'schema': 1, 'kind': 'pr-candidate', 'status': None, 'exit': None, 'message': None,
+           'main': None, 'head': None, 'original': None, 'base': None, 'change': None, 'k': None,
+           'replayed': None, 'message_from': None, 'subject': None, 'author': None, 'committer': None,
+           'settings_from': None, 'settings': None, 'versions': None, 'audit': None, 'conflicted': [],
+           'auto_resolved': [], 'gate': [], 'choices': [], 'names': None, 'conflicts': [], 'ref': None,
+           'work': None if temp else str(work), 'started': iso(t0), 'seconds': None}
+    code = OK
+    try:
+        if a.work:
+            work.mkdir(parents=True, exist_ok=True)
+            if any(work.iterdir()):
+                raise Stop(REFUSED, f'--work {work} is not empty')
+        code = _ci_merge(a, work, rec)
+    except Stop as e:
+        code = e.code
+        rec['message'] = scrub(str(e))
+        say(f'merge: STOP exit {e.code} ({CODE_NAMES[e.code]}): {e}')
+    finally:
+        LOG = None
+    rec['status'], rec['exit'] = CODE_NAMES[code], code
+    rec['seconds'] = round(now() - t0, 1)
+    body = json.dumps(rec, indent=1) + '\n'
+    if a.json == '-':
+        sys.stdout.write(body)
+    elif a.json:
+        Path(a.json).write_text(body)
+    if code == OK and a.json != '-':
+        print(rec['k'], flush=True)
+    if temp:
+        shutil.rmtree(work, ignore_errors=True)
+    return code
+
+
+def _ci_merge(a, work, rec):
+    global LOG
+    src = Path(a.repo or '.').resolve()
+    r = subprocess.run(['git', '-C', str(src), 'rev-parse', '--git-dir'], capture_output=True, text=True,
+                       env=child_env(), stdin=subprocess.DEVNULL)
+    if r.returncode:
+        raise Stop(REFUSED, f'{src} is not a git checkout')
+    clone, state = work / 'repo', work / 'state'
+    (state / 'logs').mkdir(parents=True)
+    LOG = state / 'logs' / 'merge.log'
+    r = subprocess.run(['git', 'clone', '--quiet', '--no-checkout', '--shared', str(src), str(clone)],
+                       capture_output=True, text=True, env=child_env(), stdin=subprocess.DEVNULL)
+    if r.returncode:
+        raise Stop(ERROR, f'git clone of {src} failed: {scrub(r.stderr.strip())}')
+    ns = argparse.Namespace(no_github=True, checks_cmd=None, mergiraf=a.mergiraf, weave=a.weave)
+    c = Ctx(ns, {'repo': str(clone)}, 'ci')
+    sha = {}
+    for key, rev in (('main', a.main), ('head', a.head), ('original', a.original)):
+        r = c.git('rev-parse', '--verify', '-q', f'{rev}^{{commit}}', check=False)
+        if r.returncode:
+            raise Stop(REFUSED, f'--{key} {rev}: no such commit in {src}')
+        sha[key] = rec[key] = r.stdout.strip()
+    M, H, C = sha['main'], sha['head'], sha['original']
+    if len(c.ident(C)['parents']) != 1:
+        raise Stop(REFUSED, f'original {C[:12]} has {len(c.ident(C)["parents"])} parents; it must have one')
+    if c.git('merge-base', '--is-ancestor', C, H, check=False).returncode:
+        raise Stop(REFUSED, f'original {C[:12]} is not in the history of head {H[:12]}')
+    if c.git('merge-base', '--is-ancestor', H, M, check=False).returncode == 0:
+        raise Stop(REFUSED, f'head {H[:12]} is already in main {M[:12]}')
+    bases = c.out('merge-base', '--all', M, H).split() if c.git('merge-base', M, H, check=False).stdout.strip() else []
+    if len(bases) != 1:
+        raise Stop(REFUSED, f'head {H[:12]} and main {M[:12]} have {len(bases)} merge bases; exactly one is needed')
+    base = rec['base'] = bases[0]
+    if a.config:
+        where, data = a.config, Path(a.config).read_bytes()
+    else:
+        where, data = f'{M[:12]}:{SETTINGS_FILE}', blob_at(c, f'{M}:{SETTINGS_FILE}')
+    s = project_settings(data, where)
+    rec['settings_from'] = where if data is not None else 'defaults (no settings file in main)'
+    rec['settings'] = s
+    cfg = {'repo': str(clone), 'treat_as': s['treat_as'], 'identity_check': s['identity_check']}
+    if 'resolvers' in s:
+        cfg['resolvers'] = s['resolvers'] if s['resolvers'] is not None else []
+    c = Ctx(ns, cfg, 'ci')
+    c.state_dir, c.state_file, c.lock_file = state, state / 'ci-state.json', state / 'ci.lock'
+    rec['versions'] = tool_versions(c)
+    hdr, _ = commit_parts(c, C)
+    author = person_env('author', hdr['author'])
+    msg, rec['message_from'] = landing_message(c, C, base, H)
+    rec['subject'] = msg.decode('utf-8', 'replace').split('\n', 1)[0]
+    who = s['committer'] or (s['identity_check'] or {}).get('committer')
+    if who:
+        m = PERSON_RE.fullmatch(who)
+        committer = {'GIT_COMMITTER_NAME': m.group(1), 'GIT_COMMITTER_EMAIL': m.group(2)}
+    else:
+        o = person_env('committer', hdr['committer'])
+        committer = {k: o[k] for k in ('GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL')}
+    rec['author'] = f'{author["GIT_AUTHOR_NAME"]} <{author["GIT_AUTHOR_EMAIL"]}> {author["GIT_AUTHOR_DATE"]}'
+    rec['committer'] = f'{committer["GIT_COMMITTER_NAME"]} <{committer["GIT_COMMITTER_EMAIL"]}>'
+    tree_h = c.out('rev-parse', f'{H}^{{tree}}')
+    env_s = dict(author, **committer)
+    S = subprocess.run(['git', '-C', str(clone), 'commit-tree', tree_h, '-p', base], capture_output=True, text=True,
+                       input=f'merge-tool: change of {H[:12]} on {base[:12]}\n', env=child_env(env_s))
+    if S.returncode:
+        raise Stop(ERROR, f'git commit-tree failed: {scrub(S.stderr.strip())}')
+    S = rec['change'] = S.stdout.strip()
+    cm = {'sha': S, 'diffs': [], 'commit_env': committer}
+    c.st = {'index': 0, 'log_dir': str(state / 'logs'), 'commits': [cm], 'dup_noted': []}
+    rec['replayed'] = base != M
+    say(f'merge: ci merge: main {M[:12]}, head {H[:12]}, original {C[:12]}, base {base[:12]}'
+        + ('' if rec['replayed'] else ' (head is on main already: nothing to replay)'))
+    try:
+        if rec['replayed']:
+            c.git('checkout', '--quiet', '--detach', M)
+            try:
+                step_pick(c, cm, False)
+            except Stop as e:
+                if e.code != CONFLICT:
+                    raise
+                if not c.out('diff', '--name-only', '--diff-filter=U') and \
+                        c.git('diff', '--cached', '--quiet', 'HEAD', check=False).returncode == 0:
+                    raise Stop(REFUSED, f'the change of head {H[:12]} is already in main {M[:12]}: nothing to land')
+                rec['conflicts'] = conflict_report(c)
+                say(f'merge: ci merge: conflict left after the automatic pass:')
+                cmd_conflicts(c, False)
+                n = sum(len(f['blocks']) for f in rec['conflicts'])
+                raise Stop(CONFLICT, f'{n} conflict block(s) left in '
+                                     f'{", ".join(f["file"] for f in rec["conflicts"]) or "(unmerged paths)"} '
+                                     f'after replaying head {H[:12]} onto main {M[:12]}; no K was built')
+        else:
+            c.git('checkout', '--quiet', '--detach', S)
+            cm['parent_head'] = M
+        tree = c.out('rev-parse', 'HEAD^{tree}')
+        if tree == c.out('rev-parse', f'{M}^{{tree}}'):
+            raise Stop(REFUSED, f'the change of head {H[:12]} is already in main {M[:12]}: nothing to land')
+        r = subprocess.run(['git', '-C', str(clone), 'commit-tree', tree, '-p', M], capture_output=True,
+                           input=msg, env=child_env(dict(author, **committer)))
+        if r.returncode:
+            raise Stop(ERROR, f'git commit-tree failed: {scrub(r.stderr.decode(errors="replace").strip())}')
+        K = r.stdout.decode().strip()
+        c.git('checkout', '--quiet', '--detach', K)
+        cm['parent_head'] = M
+        step_names(c, cm, False)
+        kh, km = commit_parts(c, K)
+        errs = []
+        if c.ident(K)['parents'] != [M]:
+            errs.append(f'parents {c.ident(K)["parents"]} != [{M}]')
+        if kh['author'] != hdr['author']:
+            errs.append(f'author {kh["author"]!r} != original {hdr["author"]!r}')
+        if km != msg:
+            errs.append('message differs from the one chosen')
+        if kh['tree'].decode() != tree:
+            errs.append('tree differs from the replayed tree')
+        errs += identity_errors(c, c.ident(K))
+        if errs:
+            raise Stop(VERIFY, f'K {K[:12]} failed its checks:\n  ' + '\n  '.join(errs))
+        rec['k'] = K
+        rec['audit'] = audit_commit(c, cm)
+        if a.ref:
+            c.git('update-ref', 'refs/merge-tool/k', K)
+            r = subprocess.run(['git', '-C', str(src), 'fetch', '--quiet', '--no-tags', str(clone),
+                                f'refs/merge-tool/k:{a.ref}'], capture_output=True, text=True, env=child_env(),
+                               stdin=subprocess.DEVNULL)
+            if r.returncode:
+                raise Stop(ERROR, f'storing K as {a.ref} in {src} failed: {scrub(r.stderr.strip())}')
+            rec['ref'] = a.ref
+        say(f'merge: ci merge: K {K} on main {M[:12]} ('
+            + ('identical to the PR change' if rec['audit']['identical'] else
+               'CHANGED IN REPLAY: ' + ', '.join(f'{x["file"]} by {x["by"]}' for x in rec['audit']['changed']))
+            + ')')
+        return OK
+    finally:
+        for k in ('conflicted', 'auto_resolved', 'gate', 'choices'):
+            rec[k] = cm.get(k, [])
+        rec['names'] = cm.get('names')
+
+
+GROUPS = {'ci': 'mt_ci', 'pr': 'mt_pr'}
+
+
+def group_call(argv):
+    """(module name, rest, project) when argv is `[--project N] ci|pr ...`, else None."""
+    project, i = None, 0
+    while i < len(argv) and argv[i].startswith('-'):
+        if argv[i] == '--project' and i + 1 < len(argv):
+            project, i = argv[i + 1], i + 2
+        elif argv[i].startswith('--project='):
+            project, i = argv[i].split('=', 1)[1], i + 1
+        else:
+            return None
+    if i < len(argv) and argv[i] in GROUPS:
+        return GROUPS[argv[i]], argv[i + 1:], project
+    return None
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    grp = group_call(argv)
+    if grp:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import importlib
+        return importlib.import_module(grp[0]).main(grp[1], core=sys.modules[__name__], project=grp[2])
     p = argparse.ArgumentParser(description='Replay builder commits onto a project branch; see MERGE.txt.')
     p.add_argument('commits', nargs='*', metavar='SHA[=HANDOVER_DIR]',
                    help='commits in replay order; or: init | conflicts [--json] | resolve FILE N=CHOICE ...')

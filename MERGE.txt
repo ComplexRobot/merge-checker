@@ -78,3 +78,13 @@ bin/weave-driver: Weave 0.7.1 (MIT/Apache-2.0), github.com/Ataraxy-Labs/weave v0
   binary sha256 934c1375853b78af299b8ec9d585564bede337864d4995aa97eac766dc9daa76 (archive = checksums.txt).
 SAFETY: no merge/rebase/squash/amend/force/own commit; output scrubbed of tokens; children get -B and
   PYTHONDONTWRITEBYTECODE=1; mirror copies are written with shutil, resolvers work on neutral temp names.
+PR MODE (merge.py ci|pr ...; mt_ci.py, mt_pr.py; README.md has the full interface). Built: ci merge --main M
+  --head H --original C [--repo .] [--config F] [--json PATH|-] [--work DIR] [--ref REF]. M = any commit to
+  replay onto (main's tip or another PR's candidate). base = the one merge base of M and H; H's tree is
+  committed on base and cherry-picked onto M in a scratch clone (same pick, first pass, gate, name check).
+  K: that tree, one parent M, C's message (newest `amend! ` commit's if any), author and author date;
+  committer = settings committer, else identity_check.committer, else C's. Settings: .github/merge-tool.json
+  read from M's tree, never the PR. Exit 0 (stdout: K), 1, 2 refused, 3 conflict (record `conflicts`),
+  6 K failed its checks, 13 name twice. Every other ci/pr command: exit 1 "not built". Landing: an agent
+  lands green PRs one at a time in the orchestrator's order; no workflow lands.
+  tools.lock + setup_tools.py + action.yml install both binaries by sha256 (linux-x86_64 only).

@@ -1,0 +1,26 @@
+{
+ "what": "main and the PR change different functions of app.py; the PR also adds NOTES.md. git merges it, no resolver runs",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ]
+  }
+ ],
+ "expect": {
+  "exit": 0,
+  "resolvers": [],
+  "replayed": true,
+  "conflicted": []
+ }
+}

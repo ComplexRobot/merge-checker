@@ -1,0 +1,34 @@
+{
+ "what": "main and the PR change different tokens of one line (color on main, shape in the PR). A resolver merges the tokens into a line neither side wrote; the gate rejects that and the block stays",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ]
+  }
+ ],
+ "needs": [
+  "mergiraf"
+ ],
+ "expect": {
+  "exit": 3,
+  "conflict_files": [
+   "options.py"
+  ],
+  "blocks": 1,
+  "gate_rejected": "lines differ",
+  "conflicted": [
+   "options.py"
+  ]
+ }
+}

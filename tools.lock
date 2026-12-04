@@ -1,0 +1,37 @@
+{
+ "$comment": "Pinned resolver binaries. setup_tools.py downloads each archive, checks archive_sha256, extracts member and checks binary_sha256. Only linux-x86_64 has entries; other platforms fail with exit 2.",
+ "tools": {
+  "weave": {
+   "version": "0.7.1",
+   "license": "MIT/Apache-2.0",
+   "home": "https://github.com/Ataraxy-Labs/weave",
+   "env": "MERGE_TOOL_WEAVE",
+   "binary": "weave-driver",
+   "checksum_source": "archive_sha256 is the value in the release's checksums.txt",
+   "platforms": {
+    "linux-x86_64": {
+     "url": "https://github.com/Ataraxy-Labs/weave/releases/download/v0.7.1/weave-driver-x86_64-unknown-linux-gnu.tar.gz",
+     "archive_sha256": "cab92e62f673212850f5089031c59d381d5bfb3d89d7bfb491647cd3f9fbcd19",
+     "member": "weave-driver",
+     "binary_sha256": "934c1375853b78af299b8ec9d585564bede337864d4995aa97eac766dc9daa76"
+    }
+   }
+  },
+  "mergiraf": {
+   "version": "0.20.0",
+   "license": "GPLv3",
+   "home": "https://codeberg.org/mergiraf/mergiraf",
+   "env": "MERGE_TOOL_MERGIRAF",
+   "binary": "mergiraf",
+   "checksum_source": "no published checksum: both values are hashes of the copy tested with this tool",
+   "platforms": {
+    "linux-x86_64": {
+     "url": "https://codeberg.org/mergiraf/mergiraf/releases/download/v0.20.0/mergiraf_x86_64-unknown-linux-musl.tar.gz",
+     "archive_sha256": "fc77469be936b02ab9021b984a3aebc9250a21ae3d264f2ef2198eb8b31b2a7b",
+     "member": "mergiraf",
+     "binary_sha256": "47b64ee837b110acd48a633c0bd13ff09e6a794b9739f896362464e64f7c7217"
+    }
+   }
+  }
+ }
+}

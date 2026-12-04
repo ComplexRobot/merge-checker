@@ -1,0 +1,46 @@
+name: Self-test
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tools:
+    name: Download and check the binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - id: setup
+        uses: ./
+        with:
+          cache: 'false'
+      - name: Check the installed tools
+        env:
+          BIN_DIR: ${{ steps.setup.outputs.bin-dir }}
+        run: |
+          set -euo pipefail
+          python3 -B setup_tools.py --dest "$BIN_DIR" --check-only
+          "$MERGE_TOOL_WEAVE" --version
+          "$MERGE_TOOL_MERGIRAF" --version
+          command -v merge.py
+          merge.py --help > /dev/null
+
+  tests:
+    name: Unit tests and corpus
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - uses: ./
+      - name: Run the tests
+        env:
+          MERGE_TOOL_REQUIRE_BINARIES: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -B -m unittest discover -s tests -p '*_tests.py' -v

@@ -1,0 +1,35 @@
+{
+ "what": "a true conflict: main sets LIMIT = 30, the PR sets LIMIT = 40, the same token of the same line. No resolver may decide it; the block goes to the PR",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ]
+  }
+ ],
+ "expect": {
+  "exit": 3,
+  "conflict_files": [
+   "limits.py"
+  ],
+  "blocks": 1,
+  "block_text": {
+   "old": "LIMIT = 30\n",
+   "base": "LIMIT = 20\n",
+   "new": "LIMIT = 40\n"
+  },
+  "conflicted": [
+   "limits.py"
+  ]
+ }
+}

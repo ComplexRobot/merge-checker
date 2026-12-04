@@ -1,0 +1,6 @@
+# Machine-local folders of the local mode: never committed.
+/state/
+/bin/
+/projects/
+__pycache__/
+*.pyc

@@ -1,0 +1,40 @@
+{
+ "what": "main and the PR each add a different function at the same place of funcs.py. git conflicts; weave merges both and the gate accepts",
+ "commits": [
+  {
+   "name": "base"
+  },
+  {
+   "name": "main",
+   "parents": [
+    "base"
+   ]
+  },
+  {
+   "name": "c",
+   "parents": [
+    "base"
+   ]
+  }
+ ],
+ "needs": [
+  "weave"
+ ],
+ "expect": {
+  "exit": 0,
+  "resolvers": [
+   "weave"
+  ],
+  "contains": {
+   "funcs.py": [
+    "def first():",
+    "def from_main():",
+    "def from_pr():",
+    "def last():"
+   ]
+  },
+  "conflicted": [
+   "funcs.py"
+  ]
+ }
+}
